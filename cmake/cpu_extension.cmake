@@ -1,5 +1,6 @@
 include(FetchContent)
 include(CheckCXXCompilerFlag)
+include(CheckLibraryExists)
 
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
@@ -468,6 +469,9 @@ if (NOT ENABLE_X86_ISA)
     # Note: we don't link openblas directly to _C extension, as it's available through libtorch.so 
     if (_VLLM_TORCH_OPENBLAS_LIBS)
         list(GET _VLLM_TORCH_OPENBLAS_LIBS 0 VLLM_OPENBLAS_LIB)
+        unset(VLLM_OPENBLAS_HAS_SBGEMM CACHE)
+        check_library_exists("${VLLM_OPENBLAS_LIB}" sbgemm_ ""
+                             VLLM_OPENBLAS_HAS_SBGEMM)
         message(STATUS "CPU OpenBLAS library: ${VLLM_OPENBLAS_LIB}")
     endif()
 endif()
@@ -696,7 +700,7 @@ else()
         WITH_SOABI
     )
     target_compile_definitions(_C PRIVATE VLLM_STANDALONE_CPU_MRV2)
-    if (VLLM_OPENBLAS_LIB)
+    if (VLLM_OPENBLAS_LIB AND VLLM_OPENBLAS_HAS_SBGEMM)
         target_compile_definitions(_C PRIVATE VLLM_HAS_OPENBLAS)
     endif()
 endif()
