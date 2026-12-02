@@ -16,6 +16,7 @@ from .rvv_gdn_recurrent_backend import (
     gdn_blocked_state_dispatch,
     gdn_decode_dispatch,
     gdn_layer_dispatch,
+    gdn_prefill_checkpoint_dispatch,
     gdn_recurrent_dispatch,
 )
 from .rvv_linear_backend import load_library, model_dispatch, rms_norm_dispatch
@@ -40,8 +41,22 @@ class RVVCPUWorker(CPUWorker):
         fuse_decoder = os.environ.get("RVV_DECODER_LAYER") == "1"
         router_path = os.environ.get("RVV_MOE_ROUTER_LIBRARY")
         blocked_state = os.environ.get("RVV_GDN_BLOCKED_STATE") == "1"
+        prefill_checkpoints = os.environ.get("RVV_GDN_PREFILL_CHECKPOINT") == "1"
+        if prefill_checkpoints and (
+            not blocked_state or not hasattr(library, "rvv_gdn_recurrent_bf16")
+        ):
+            raise ValueError(
+                "RVV GDN prefill checkpoints require blocked RVV GDN state"
+            )
         if fuse_decoder and not router_path:
             raise ValueError("RVV_DECODER_LAYER requires RVV_MOE_ROUTER_LIBRARY")
+        prefill_workspace_tokens = None
+        if prefill_checkpoints:
+            # Reuse GDN scratch for wide prefills up to the scheduler's token budget.
+            scheduler = self.vllm_config.scheduler_config
+            prefill_workspace_tokens = (
+                scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens
+            )
         self._rvv_hooks.close()
         self._rvv_gdn_state = nullcontext
         self._rvv_calls.clear()
@@ -74,6 +89,8 @@ class RVVCPUWorker(CPUWorker):
                     gdn_conv_dispatch(
                         library,
                         self._rvv_calls,
+                        prefill_checkpoints=prefill_checkpoints,
+                        prefill_workspace_tokens=prefill_workspace_tokens,
                     )
                 )
             if hasattr(library, "rvv_gdn_recurrent_bf16"):
@@ -81,6 +98,8 @@ class RVVCPUWorker(CPUWorker):
                     gdn_recurrent_dispatch(
                         library,
                         self._rvv_calls,
+                        prefill_checkpoints=prefill_checkpoints,
+                        prefill_workspace_tokens=prefill_workspace_tokens,
                     )
                 )
             if os.environ.get("RVV_GDN_DECODE") == "1":
@@ -109,6 +128,9 @@ class RVVCPUWorker(CPUWorker):
                     bf16_gemv=True,
                 ),
                 rms_norm_dispatch(library, self._rvv_calls),
+                gdn_prefill_checkpoint_dispatch(self.vllm_config)
+                if prefill_checkpoints
+                else nullcontext(),
             ):
                 super().load_model(load_dummy_weights=load_dummy_weights)
             self._rvv_hooks = runtime_hooks.pop_all()

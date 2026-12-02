@@ -3127,10 +3127,16 @@ class EngineArgs:
                 "or produce incorrect outputs.",
             )
 
-        # Disable chunked prefill and prefix caching for:
-        # RISCV CPUs in V1
-        if current_platform.is_cpu() and current_platform.get_cpu_architecture() in (
-            CpuArchEnum.RISCV,
+        # The EVB2 hybrid-cache probe explicitly opts in to both features.
+        if (
+            current_platform.is_cpu()
+            and current_platform.get_cpu_architecture() == CpuArchEnum.RISCV
+            and not (
+                os.environ.get("RVV_HYBRID_CACHE_PROBE") == "1"
+                and model_config.architecture == "Qwen3_5MoeForConditionalGeneration"
+                and self.enable_chunked_prefill
+                and self.enable_prefix_caching
+            )
         ):
             logger.info(
                 "Chunked prefill is not supported for"
