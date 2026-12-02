@@ -5,11 +5,27 @@
 
 import ctypes
 import platform
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
+from threading import local
 from unittest.mock import patch
 
 import torch
+
+_prefill_projection_scope = local()
+
+
+@contextmanager
+def reuse_prefill_projection_output(projection, workspace):
+    """Borrow output storage until the consuming layer's forward finishes."""
+    previous = getattr(_prefill_projection_scope, "active", None)
+    _prefill_projection_scope.active = (
+        (projection, workspace) if previous is None else (None, None)
+    )
+    try:
+        yield
+    finally:
+        _prefill_projection_scope.active = previous
 
 
 def load_library(path: Path) -> ctypes.CDLL:
@@ -84,7 +100,21 @@ class RVVLinear:
             )
         x = x.contiguous()
         m = x.numel() // self.k
-        out = torch.empty((*x.shape[:-1], self.n), dtype=x.dtype, device=x.device)
+        shape = (*x.shape[:-1], self.n)
+        scope = (
+            getattr(_prefill_projection_scope, "active", None)
+            if self.packed and x.ndim == 2 and m >= 512
+            else None
+        )
+        if scope is not None and scope[0] is self:
+            workspace = scope[1]
+            buffer = getattr(workspace, "output", None)
+            if buffer is None or buffer.size(0) < m or buffer.size(1) != self.n:
+                buffer = torch.empty(shape, dtype=x.dtype, device=x.device)
+                workspace.output = buffer
+            out = buffer[:m]
+        else:
+            out = torch.empty(shape, dtype=x.dtype, device=x.device)
         ptrs = (x.data_ptr(), self.weight.data_ptr(), out.data_ptr())
         if self.packed:
             self.op(*ptrs, m, self.k, self.n)
@@ -167,6 +197,7 @@ def bind_rms_norm(library: ctypes.CDLL):
     return norm
 
 
+@contextmanager
 def rms_norm_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
     from vllm.model_executor.layers.layernorm import RMSNorm
 
@@ -207,4 +238,160 @@ def rms_norm_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
         )
         return out if residual_out is None else (out, residual_out)
 
-    return patch.object(RMSNorm, "forward_cpu", forward)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(RMSNorm, "forward_cpu", forward))
+        if hasattr(library, "rvv_gemma_rms_norm_bf16"):
+            stack.enter_context(gemma_norm_dispatch(library, calls))
+        if hasattr(library, "rvv_rms_norm_gated_bf16"):
+            stack.enter_context(gated_norm_dispatch(library, calls))
+        yield
+
+
+def _norm_scope(calls: dict[str, int], name: str):
+    calls[name] = calls.get(name, 0) + 1
+    if torch.autograd._profiler_enabled():
+        return torch.profiler.record_function(f"vllm.cpu.{name}")
+    return nullcontext()
+
+
+def gemma_norm_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+
+    baseline = GemmaRMSNorm.forward_cpu
+    op = library.rvv_gemma_rms_norm_bf16
+    op.restype = None
+    op.argtypes = (
+        [ctypes.c_void_p] * 5
+        + [ctypes.c_long] * 2
+        + [
+            ctypes.c_float,
+            ctypes.c_long,
+        ]
+    )
+
+    def forward(layer, x, residual=None):
+        if (
+            x.dtype != torch.bfloat16
+            or x.shape[-1] == 0
+            or layer.weight.numel() != x.shape[-1]
+            or layer.weight.dtype not in (torch.bfloat16, torch.float32)
+            or (
+                residual is not None
+                and (residual.dtype != x.dtype or residual.shape != x.shape)
+            )
+        ):
+            return baseline(layer, x, residual)
+        x = x.contiguous()
+        out = torch.empty_like(x)
+        weight = layer.weight.contiguous()
+        residual = residual.contiguous() if residual is not None else None
+        residual_out = torch.empty_like(x) if residual is not None else None
+        width = x.shape[-1]
+        with _norm_scope(calls, "rvv_gemma_rms_norm"):
+            op(
+                x.data_ptr(),
+                residual.data_ptr() if residual is not None else None,
+                weight.data_ptr(),
+                out.data_ptr(),
+                residual_out.data_ptr() if residual_out is not None else None,
+                x.numel() // width,
+                width,
+                layer.variance_epsilon,
+                weight.dtype == torch.float32,
+            )
+        return out if residual_out is None else (out, residual_out)
+
+    return patch.object(GemmaRMSNorm, "forward_cpu", forward)
+
+
+def gated_norm_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+
+    baseline = RMSNormGated.forward_cpu
+    op = library.rvv_rms_norm_gated_bf16
+    op.restype = None
+    op.argtypes = (
+        [ctypes.c_void_p] * 4
+        + [ctypes.c_long] * 2
+        + [
+            ctypes.c_float,
+            ctypes.c_long,
+        ]
+    )
+    silu_op = getattr(library, "rvv_gdn_rms_norm_silu_bf16", None)
+    if silu_op is not None:
+        silu_op.restype = None
+        silu_op.argtypes = (
+            [ctypes.c_void_p] * 5
+            + [ctypes.c_long] * 4
+            + [
+                ctypes.c_float,
+                ctypes.c_long,
+            ]
+        )
+        bf16_bits = torch.arange(65536, dtype=torch.int32, device="cpu").to(torch.int16)
+        silu_table = torch.nn.functional.silu(bf16_bits.view(torch.bfloat16).float())
+
+    def forward(layer, x, z=None):
+        if (
+            x.dtype != torch.bfloat16
+            or x.shape[-1] == 0
+            or layer.weight.numel() != x.shape[-1]
+            or layer.weight.dtype not in (torch.bfloat16, torch.float32)
+            or not layer.norm_before_gate
+            or layer.group_size is not None
+            or z is None
+            or z.shape != x.shape
+            or layer.activation not in ("silu", "swish", "sigmoid")
+        ):
+            return baseline(layer, x, z)
+        x = x.contiguous()
+        out = torch.empty_like(x)
+        weight = layer.weight.contiguous()
+        width = x.shape[-1]
+        with _norm_scope(calls, "rvv_gated_rms_norm"):
+            if (
+                silu_op is not None
+                and layer.activation in ("silu", "swish")
+                and x.device.type == z.device.type == weight.device.type == "cpu"
+                and x.shape[1:] == (32, 128)
+                and x.size(0) >= 512
+                and z.dtype == torch.bfloat16
+                and z.stride(0) >= 32 * 128
+                and z.stride()[1:] == (128, 1)
+            ):
+                silu_op(
+                    x.data_ptr(),
+                    z.data_ptr(),
+                    weight.data_ptr(),
+                    silu_table.data_ptr(),
+                    out.data_ptr(),
+                    x.size(0),
+                    x.size(1),
+                    width,
+                    z.stride(0),
+                    layer.eps,
+                    weight.dtype == torch.float32,
+                )
+                count = "rvv_gdn_silu_lookup"
+                calls[count] = calls.get(count, 0) + 1
+                return out
+            activate = (
+                torch.sigmoid
+                if layer.activation == "sigmoid"
+                else torch.nn.functional.silu
+            )
+            gate = activate(z.float()).contiguous()
+            op(
+                x.data_ptr(),
+                gate.data_ptr(),
+                weight.data_ptr(),
+                out.data_ptr(),
+                x.numel() // width,
+                width,
+                layer.eps,
+                weight.dtype == torch.float32,
+            )
+        return out
+
+    return patch.object(RMSNormGated, "forward_cpu", forward)

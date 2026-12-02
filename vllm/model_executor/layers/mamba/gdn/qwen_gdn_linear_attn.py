@@ -1202,7 +1202,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         return mixed_qkv_out, z_out, b_out, a_out
 
     def rearrange_mixed_qkv(self, mixed_qkv):
-        """Split packed qkv into contiguous (1, seq, heads, dim) tensors.
+        """Split packed qkv into (1, seq, heads, dim) tensors.
 
         The original code used ``rearrange(x, "l (h d) -> 1 l h d", d=...)``
         followed by ``.contiguous()`` on each tensor.  This version flattens
@@ -1219,6 +1219,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         v_dim = self.value_dim // self.tp_size
 
         query, key, value = torch.split(mixed_qkv, [q_dim, k_dim, v_dim], dim=-1)
+
+        if mixed_qkv.device.type == "cpu" and mixed_qkv.dtype == torch.bfloat16:
+            return (
+                query.view(1, seq_len, -1, self.head_k_dim),
+                key.view(1, seq_len, -1, self.head_k_dim),
+                value.view(1, seq_len, -1, self.head_v_dim),
+            )
 
         fused = torch.cat(
             [query.reshape(-1), key.reshape(-1), value.reshape(-1)], dim=0

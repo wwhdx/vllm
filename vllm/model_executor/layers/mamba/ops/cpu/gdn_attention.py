@@ -243,7 +243,12 @@ def _cpu_gdn_attention_nonspec(
 
     # [num_allocated_slots, num_v_heads / tp_size, v_dim, k_dim]
     ssm_state = layer.kv_cache[1]
-    mixed_qkv = mixed_qkv.contiguous()
+    if (
+        use_cpp_conv
+        or attn_metadata_i.num_prefill_tokens < 512
+        or not getattr(causal_conv1d_torch, "accepts_strided_qkv", False)
+    ):
+        mixed_qkv = mixed_qkv.contiguous()
     a = a.contiguous()
     b = b.contiguous()
 
