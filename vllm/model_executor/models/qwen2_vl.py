@@ -40,7 +40,6 @@ from transformers.models.qwen2_vl.configuration_qwen2_vl import (
     Qwen2VLConfig,
     Qwen2VLVisionConfig,
 )
-from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
@@ -1015,6 +1014,10 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         )
 
         if do_resize:
+            from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+                smart_resize,
+            )
+
             resized_height, resized_width = smart_resize(
                 height=image_height,
                 width=image_width,

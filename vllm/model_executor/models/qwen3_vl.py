@@ -35,16 +35,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import BatchFeature, ProcessorMixin
 from transformers.models.qwen2_vl import Qwen2VLImageProcessor
-from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
-    smart_resize as image_smart_resize,
-)
 from transformers.models.qwen3_vl import Qwen3VLProcessor, Qwen3VLVideoProcessor
 from transformers.models.qwen3_vl.configuration_qwen3_vl import (
     Qwen3VLConfig,
     Qwen3VLVisionConfig,
-)
-from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
-    smart_resize as video_smart_resize,
 )
 from transformers.video_utils import VideoMetadata
 
@@ -991,13 +985,19 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
 
         if do_resize:
             if is_video:
-                smart_resize = video_smart_resize
+                from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
+                    smart_resize,
+                )
+
                 extra_kwargs = {
                     "num_frames": num_frames,
                     "temporal_factor": temporal_patch_size,
                 }
             else:
-                smart_resize = image_smart_resize
+                from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+                    smart_resize,
+                )
+
                 extra_kwargs = {}
 
             resized_height, resized_width = smart_resize(

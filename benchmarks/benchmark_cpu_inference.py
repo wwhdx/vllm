@@ -77,6 +77,8 @@ def main():
         "--profile-case", nargs=2, type=int, metavar=("BATCH", "PROMPT_TOKENS")
     )
     parser.add_argument("--logprobs", type=int)
+    parser.add_argument("--language-model-only", action="store_true")
+    parser.add_argument("--worker-cls", default="auto")
     parser.add_argument("--rvv-library", type=Path, help="Standalone RVV prototype")
     parser.add_argument("--rvv-rms-norm", action="store_true")
     args = parser.parse_args()
@@ -120,6 +122,8 @@ def main():
             enable_chunked_prefill=False,
             async_scheduling=False,
             distributed_executor_backend="uni",
+            language_model_only=args.language_model_only,
+            worker_cls=args.worker_cls,
             disable_log_stats=False,
             enable_logging_iteration_details=True,
             max_num_seqs=max(batch for batch, _ in cases),
@@ -132,6 +136,9 @@ def main():
         )
     startup_s = time.perf_counter() - start
     core = llm.llm_engine.engine_core.engine_core
+    rvv_calls = getattr(
+        core.model_executor.driver_worker.worker, "_rvv_calls", rvv_calls
+    )
     step = core.step_fn
     sampling = SamplingParams(
         temperature=0,

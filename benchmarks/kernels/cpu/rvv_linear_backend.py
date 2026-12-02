@@ -38,6 +38,16 @@ def load_library(path: Path) -> ctypes.CDLL:
     return library
 
 
+def small_batch_limit(library: ctypes.CDLL) -> int:
+    query = getattr(library, "rvv_small_batch_limit", None)
+    if query is None:
+        # Earlier builds with small-batch entry points accept up to four rows.
+        return 4
+    query.restype = ctypes.c_long
+    query.argtypes = []
+    return query()
+
+
 class RVVLinear:
     def __init__(self, library: ctypes.CDLL, weight: torch.Tensor, *, packed: bool):
         supported_dtypes = (
@@ -85,7 +95,12 @@ class RVVLinear:
         return out
 
 
-def model_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
+def model_dispatch(
+    library: ctypes.CDLL,
+    calls: dict[str, int],
+    *,
+    bf16_gemv: bool = False,
+):
     from vllm.model_executor.layers import utils
 
     dispatch_default = utils.dispatch_cpu_unquantized_gemm
@@ -107,13 +122,17 @@ def model_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
 
         packed = weight.dtype == torch.bfloat16
         rvv = RVVLinear(library, weight, packed=packed)
+        decode = (
+            RVVLinear(library, weight, packed=False) if packed and bf16_gemv else None
+        )
         baseline = None
-        if packed:
-            if remove_weight:
-                layer.weight = torch.nn.Parameter(
-                    torch.empty(0, dtype=weight.dtype), requires_grad=False
-                )
-        else:
+        # Keep the original embedding layout when remove_weight is false.
+        # Packed BF16 GEMM also handles multi-row LM-head calls.
+        if packed and remove_weight:
+            layer.weight = torch.nn.Parameter(
+                torch.empty(0, dtype=weight.dtype), requires_grad=False
+            )
+        elif not packed:
             dispatch_default(layer, remove_weight)
             baseline = layer.cpu_linear
 
@@ -121,7 +140,10 @@ def model_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
             if baseline is not None and x.numel() != rvv.k:
                 return baseline(x, weight, bias)
             assert bias is None
+            op = decode if decode is not None and x.numel() == rvv.k else rvv
             key = "rvv_gemm" if packed else "rvv_gemv"
+            if decode is not None and op is decode:
+                key = "rvv_bf16_gemv"
             calls[key] = calls.get(key, 0) + 1
             scope = (
                 torch.profiler.record_function(f"vllm.cpu.{key}")
@@ -129,8 +151,10 @@ def model_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
                 else nullcontext()
             )
             with scope:
-                return rvv(x)
+                return op(x)
 
+        linear.rvv_decode = decode
+        linear.rvv_packed = rvv if packed else None
         layer.cpu_linear = linear
 
     return patch.object(utils, "dispatch_cpu_unquantized_gemm", dispatch)

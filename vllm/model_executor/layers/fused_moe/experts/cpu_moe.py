@@ -53,6 +53,42 @@ from vllm.utils.math_utils import round_up
 
 logger = init_logger(__name__)
 
+
+def _python_unquantized_moe(
+    output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    activation: MoEActivation,
+    apply_router_weight_on_input: bool,
+) -> None:
+    """Evaluate unpadded expert weights with FP32 accumulation."""
+    if activation is not MoEActivation.SILU:
+        raise RuntimeError(f"CPU reference only implements SILU, got {activation}")
+    x = hidden_states.to(torch.float32)
+    expert_weights: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    intermediate = w2.shape[-1]
+    out = torch.zeros((x.shape[0], output.shape[-1]), dtype=torch.float32)
+    for t in range(x.shape[0]):
+        acc = torch.zeros(output.shape[-1], dtype=torch.float32)
+        for k in range(topk_ids.shape[1]):
+            e = int(topk_ids[t, k])
+            if e not in expert_weights:
+                expert_weights[e] = (w1[e].float(), w2[e].float())
+            gate_up_weight, down_weight = expert_weights[e]
+            gate_up = torch.mv(gate_up_weight, x[t])
+            gate = gate_up[:intermediate]
+            up = gate_up[intermediate:]
+            act = torch.nn.functional.silu(gate) * up
+            y = torch.mv(down_weight, act)
+            weight = 1.0 if apply_router_weight_on_input else float(topk_weights[t, k])
+            acc += weight * y
+        out[t] = acc
+    output.copy_(out.to(output.dtype))
+
+
 _CPU_ACT_METHODS = {
     MoEActivation.SILU: CPUActMethod.SILU_AND_MUL,
     MoEActivation.GELU: CPUActMethod.GELU_AND_MUL,
@@ -168,6 +204,7 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
     ):
         super().__init__(moe_config, quant_config)
         self._use_zentorch = False
+        self._cpu_reference = False
 
     @classmethod
     def _supports_grouped_gemm(
@@ -267,6 +304,8 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
         return True
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self._cpu_reference:
+            return
         self._use_zentorch = is_zentorch_moe_supported(layer)
         if self._use_zentorch:
             return
@@ -315,6 +354,18 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
     ) -> None:
         # apply_router_weight_on_input (topk=1 only) is already applied to
         # hidden_states by MoEPrepareAndFinalizeNoDPEPModular.prepare().
+        if self._cpu_reference:
+            _python_unquantized_moe(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                apply_router_weight_on_input,
+            )
+            return
         if self._use_zentorch:
             torch.ops.zentorch.zentorch_fused_moe(
                 output,
