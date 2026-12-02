@@ -110,6 +110,7 @@ else()
     find_isa(${CPUINFO} "S390" S390_FOUND)
     find_isa(${CPUINFO} "zvfhmin" RVV_FP16_FOUND) # Check for RISC-V Vector FP16 support
     find_isa(${CPUINFO} "zvfbfmin" RVV_BF16_FOUND) # Check for RISC-V Vector BF16 support
+    find_isa(${CPUINFO} "zvfbfwma" RVV_BF16_FMA_FOUND)
 
     # Support cross-compilation by allowing override via environment variables
     if (ENABLE_ARM_BF16)
@@ -276,7 +277,14 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
         # define automatically when those extensions appear in -march.
         if(RVV_BF16_FOUND)
             message(STATUS "BF16 extension detected")
-            set(MARCH_FLAGS -march=rv64gcv_zvfh_zfbfmin_zvfbfmin_zvl${VLLM_RVV_VLEN}b -mrvv-vector-bits=zvl -mabi=lp64d)
+            set(RVV_MARCH "rv64gcv_zvfh_zfbfmin_zvfbfmin_zvl${VLLM_RVV_VLEN}b")
+            set(MARCH_FLAGS -march=${RVV_MARCH} -mrvv-vector-bits=zvl -mabi=lp64d)
+            if(RVV_BF16_FMA_FOUND AND VLLM_RVV_VLEN MATCHES "^(128|256)$")
+                check_cxx_compiler_flag("-march=${RVV_MARCH}_zvfbfwma" RVV_BF16_FMA_COMPILES)
+                if(RVV_BF16_FMA_COMPILES)
+                    set(RVV_ATTN_MARCH "${RVV_MARCH}_zvfbfwma")
+                endif()
+            endif()
         elseif(RVV_FP16_FOUND)
             message(WARNING "BF16 functionality is not available.")
             set(MARCH_FLAGS -march=rv64gcv_zvfh_zvl${VLLM_RVV_VLEN}b -mrvv-vector-bits=zvl -mabi=lp64d)
@@ -511,6 +519,12 @@ set(VLLM_EXT_SRC
     "csrc/cpu/fp8_quant.cpp"
     "csrc/cpu/torch_bindings.cpp")
 
+if (RVV_ATTN_MARCH)
+    list(APPEND VLLM_EXT_SRC "csrc/cpu/cpu_attn_rvv_bf16.cpp")
+    set_source_files_properties("csrc/cpu/cpu_attn_rvv_bf16.cpp"
+        PROPERTIES COMPILE_OPTIONS "-march=${RVV_ATTN_MARCH}")
+endif()
+
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND VLLM_RVV_VLEN AND
         VLLM_RVV_VLEN GREATER 0 AND (RVV_FP16_FOUND OR RVV_BF16_FOUND))
     set(VLLM_EXT_SRC
@@ -700,6 +714,9 @@ else()
         WITH_SOABI
     )
     target_compile_definitions(_C PRIVATE VLLM_STANDALONE_CPU_MRV2)
+    if (RVV_ATTN_MARCH)
+        target_compile_definitions(_C PRIVATE VLLM_RVV_BF16_ATTN)
+    endif()
     if (VLLM_OPENBLAS_LIB AND VLLM_OPENBLAS_HAS_SBGEMM)
         target_compile_definitions(_C PRIVATE VLLM_HAS_OPENBLAS)
     endif()

@@ -205,6 +205,7 @@ extend-ignore-identifiers-re = [".*[Uu][Ee][0-9][Mm][0-9].*"]
 
 [tool.typos.default.extend-identifiers]
 __riscv_vor_vv_u8m2 = "__riscv_vor_vv_u8m2"
+__riscv_vor_vv_u32 = "__riscv_vor_vv_u32"
 a63ede7 = "a63ede7"
 bbc5b7ede = "bbc5b7ede"
 NOOPs = "NOOPs"

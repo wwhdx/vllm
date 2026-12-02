@@ -1063,7 +1063,7 @@ struct AttentionInput {
       const int32_t left_window_size, const int32_t right_window_size,      \
       float scale, const float softcap_scale,                               \
       const float *__restrict__ alibi_slopes, const bool is_first_iter,     \
-      const bool use_sink, const bool debug_info
+      const bool use_sink, const bool debug_info, const bool qk_bf16
 
 #define CPU_ATTENTION_PARAMS                                                  \
   q_heads_buffer, k_head_cache_ptr, v_head_cache_ptr, logits_buffer,          \
@@ -1071,7 +1071,8 @@ struct AttentionInput {
       kv_tile_start_pos, kv_tile_end_pos, kv_tile_token_num,                  \
       kv_cache_num_blocks_stride, q_head_num, q_token_num, q_tile_start_pos,  \
       q_heads_per_kv, block_size, left_window_size, right_window_size, scale, \
-      softcap_scale, alibi_slopes, is_first_iter, use_sink, debug_info
+      softcap_scale, alibi_slopes, is_first_iter, use_sink, debug_info,       \
+      qk_bf16
 
 enum class AttentionGemmPhase { QK, PV };
 
@@ -1243,10 +1244,17 @@ class AttentionMainLoop {
 
             // By default, logits_buffer, q_buffer and k_cache are row-major,
             // but may be packed by ISA implementation.
-            tile_gemm_t::template gemm<AttentionGemmPhase::QK, head_dim>(
-                q_head_num, q_heads_buffer, k_cache_block_ptr,
-                curr_logits_buffer, head_dim, block_size, kv_tile_token_num,
-                block_size, head_dim, false);
+            if constexpr (ISAType == ISA::RVV) {
+              tile_gemm_t::template gemm<AttentionGemmPhase::QK, head_dim>(
+                  q_head_num, q_heads_buffer, k_cache_block_ptr,
+                  curr_logits_buffer, head_dim, block_size, kv_tile_token_num,
+                  block_size, head_dim, false, qk_bf16);
+            } else {
+              tile_gemm_t::template gemm<AttentionGemmPhase::QK, head_dim>(
+                  q_head_num, q_heads_buffer, k_cache_block_ptr,
+                  curr_logits_buffer, head_dim, block_size, kv_tile_token_num,
+                  block_size, head_dim, false);
+            }
 
             if constexpr (scale_on_logits) {
               float* __restrict__ scale_curr_logits_buffer = curr_logits_buffer;
@@ -1899,6 +1907,12 @@ class AttentionMainLoop {
                     curr_q_heads_per_kv, q_token_num_stride, q_head_num_stride,
                     scale);
               }
+              bool qk_bf16 = false;
+              if constexpr (ISAType == ISA::RVV) {
+                qk_bf16 = attn_impl.can_use_bf16_qk(
+                    q_buffer, static_cast<int64_t>(q_head_tile_size) * head_dim,
+                    rounded_kv_tile_end_pos - rounded_kv_tile_start_pos);
+              }
 
               if (use_sink) {
                 alignas(64) float s_aux_fp32[max_q_head_num_per_iter];
@@ -2038,7 +2052,8 @@ class AttentionMainLoop {
                       q_tile_token_num, q_tile_pos_left, curr_q_heads_per_kv,
                       block_size, sliding_window_left, sliding_window_right,
                       scale, softcap_scale, curr_alibi_slopes,
-                      first_iter_flag[q_iter_idx], use_sink, debug_info);
+                      first_iter_flag[q_iter_idx], use_sink, debug_info,
+                      qk_bf16);
                   first_iter_flag[q_iter_idx] = false;
                 }
               }

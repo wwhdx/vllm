@@ -21,6 +21,18 @@
 
 namespace cpu_attention {
 
+  #ifdef VLLM_RVV_BF16_ATTN
+extern "C" void cpu_attn_rvv_bf16_qk(const float* query, const void* key,
+                                     float* logits, int32_t rows, int32_t cols,
+                                     int32_t depth, int64_t lda, int64_t ldb,
+                                     int64_t ldc);
+extern "C" void cpu_attn_rvv_bf16_pv16(const float* probability,
+                                       const void* value, float* output,
+                                       int32_t cols, int32_t depth, int64_t lda,
+                                       int64_t ldb, int64_t ldc,
+                                       bool accumulate);
+  #endif
+
 namespace {
 
   #define BLOCK_SIZE_ALIGNMENT 32
@@ -233,18 +245,34 @@ template <typename kv_cache_t>
 class TileGemmRVV {
  public:
   template <AttentionGemmPhase phase, int32_t k_size>
-  FORCE_INLINE static void gemm(const int32_t m_size,
-                                float* __restrict__ a_tile,
-                                kv_cache_t* __restrict__ b_tile,
-                                float* __restrict__ c_tile, const int64_t lda,
-                                const int64_t ldb, const int64_t ldc,
-                                const int32_t block_size,
-                                const int32_t dynamic_k_size,
-                                const bool accum_c) {
+  FORCE_INLINE static void gemm(
+      const int32_t m_size, float* __restrict__ a_tile,
+      kv_cache_t* __restrict__ b_tile, float* __restrict__ c_tile,
+      const int64_t lda, const int64_t ldb, const int64_t ldc,
+      const int32_t block_size, const int32_t dynamic_k_size,
+      const bool accum_c, [[maybe_unused]] const bool qk_bf16 = false) {
     if constexpr (phase == AttentionGemmPhase::QK) {
+  #ifdef VLLM_RVV_BF16_ATTN
+      if constexpr (std::is_same_v<kv_cache_t, c10::BFloat16>) {
+        if (qk_bf16 && !accum_c) {
+          cpu_attn_rvv_bf16_qk(a_tile, b_tile, c_tile, m_size,
+                               BLOCK_SIZE_ALIGNMENT, k_size, lda, ldb, ldc);
+          return;
+        }
+      }
+  #endif
       gemm_macro_rvv_fma_Mx8_Ku4<BLOCK_SIZE_ALIGNMENT, kv_cache_t>(
           a_tile, b_tile, c_tile, m_size, k_size, lda, ldb, ldc, accum_c);
     } else {
+  #ifdef VLLM_RVV_BF16_ATTN
+      if constexpr (std::is_same_v<kv_cache_t, c10::BFloat16>) {
+        if (m_size == 16) {
+          cpu_attn_rvv_bf16_pv16(a_tile, b_tile, c_tile, HEAD_SIZE_ALIGNMENT,
+                                 dynamic_k_size, lda, ldb, ldc, accum_c);
+          return;
+        }
+      }
+  #endif
       gemm_macro_rvv_fma_Mx8_Ku4<HEAD_SIZE_ALIGNMENT, kv_cache_t>(
           a_tile, b_tile, c_tile, m_size, dynamic_k_size, lda, ldb, ldc,
           accum_c);
@@ -298,6 +326,31 @@ class AttentionImpl<ISA::RVV, scalar_t, head_dim, kv_cache_scalar_t> {
 
   constexpr static int64_t v_cache_head_group_stride(const int32_t block_size) {
     return HeadDimAlignment;
+  }
+
+  static bool can_use_bf16_qk([[maybe_unused]] const float* q_buffer,
+                              [[maybe_unused]] int64_t elements,
+                              [[maybe_unused]] int32_t kv_tokens) {
+  #ifdef VLLM_RVV_BF16_ATTN
+    if constexpr (std::is_same_v<scalar_t, c10::BFloat16>) {
+      if (kv_tokens < 256) return false;
+      // Check the scaled query once before reusing it across KV blocks.
+      constexpr size_t vl = 16;
+      auto bits = RVVI(__riscv_vmv_v_x_u32, LMUL_512)(0, vl);
+      for (int64_t i = 0; i < elements; i += vl) {
+        const auto values =
+            RVVI(__riscv_vle32_v_f32, LMUL_512)(q_buffer + i, vl);
+        const auto raw =
+            RVVI4(__riscv_vreinterpret_v_f32, LMUL_512, _u32, LMUL_512)(values);
+        bits = RVVI(__riscv_vor_vv_u32, LMUL_512)(bits, raw, vl);
+      }
+      const auto zero = __riscv_vmv_v_x_u32m1(0, 1);
+      const auto combined =
+          RVVI3(__riscv_vredor_vs_u32, LMUL_512, _u32m1)(bits, zero, vl);
+      return (__riscv_vmv_x_s_u32m1_u32(combined) & 0xffffU) == 0;
+    }
+  #endif
+    return false;
   }
 
   static void copy_q_heads_tile(scalar_t* __restrict__ src,
