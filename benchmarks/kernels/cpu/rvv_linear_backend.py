@@ -130,10 +130,18 @@ def model_dispatch(
     calls: dict[str, int],
     *,
     bf16_gemv: bool = False,
+    lm_head_codec: bool = False,
 ):
     from vllm.model_executor.layers import utils
 
     dispatch_default = utils.dispatch_cpu_unquantized_gemm
+    prepare_head = None
+    if lm_head_codec:
+        from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+        from .rvv_moe_codec import bind_lm_head_codec
+
+        prepare_head = bind_lm_head_codec(library, calls)
 
     def dispatch(layer, remove_weight):
         weight = layer.weight
@@ -155,6 +163,13 @@ def model_dispatch(
         decode = (
             RVVLinear(library, weight, packed=False) if packed and bf16_gemv else None
         )
+        compressed_head = (
+            prepare_head(decode, rvv)
+            if prepare_head is not None
+            and decode is not None
+            and isinstance(layer, ParallelLMHead)
+            else None
+        )
         baseline = None
         # Keep the original embedding layout when remove_weight is false.
         # Packed BF16 GEMM also handles multi-row LM-head calls.
@@ -170,6 +185,10 @@ def model_dispatch(
             if baseline is not None and x.numel() != rvv.k:
                 return baseline(x, weight, bias)
             assert bias is None
+            if compressed_head is not None:
+                result = compressed_head(x)
+                if result is not None:
+                    return result
             op = decode if decode is not None and x.numel() == rvv.k else rvv
             key = "rvv_gemm" if packed else "rvv_gemv"
             if decode is not None and op is decode:
