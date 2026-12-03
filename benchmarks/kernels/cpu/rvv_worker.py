@@ -8,6 +8,11 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from vllm.logger import init_logger
+from vllm.utils.rvv_qwen36 import (
+    bundled_qwen36_library_paths,
+    supports_qwen36_rvv_hardware,
+    supports_qwen36_rvv_model,
+)
 from vllm.v1.worker.cpu_worker import CPUWorker
 
 from .rvv_decoder_backend import decoder_layer_dispatch
@@ -38,12 +43,32 @@ class RVVCPUWorker(CPUWorker):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if not self.model_config.enforce_eager:
             raise ValueError("The RVV benchmark worker requires --enforce-eager")
-        library = load_library(Path(os.environ["RVV_CPU_LIBRARY"]))
+        bundled_library, bundled_router = bundled_qwen36_library_paths()
+        library_override = os.environ.get("RVV_CPU_LIBRARY")
+        if library_override is None and not supports_qwen36_rvv_hardware(
+            bundled_library
+        ):
+            raise RuntimeError(
+                "The bundled Qwen3.6 RVV library requires VLEN 128, Zvbb, and Zvfbfwma"
+            )
+        library = load_library(
+            bundled_library if library_override is None else Path(library_override)
+        )
         fuse_decoder = os.environ.get("RVV_DECODER_LAYER") == "1"
         compact_gate = os.environ.get("RVV_PACKED_GATE_CODEC") == "1"
         compact_down = os.environ.get("RVV_PACKED_DOWN_CODEC") == "1"
         compact_moe = compact_gate or compact_down
         router_path = os.environ.get("RVV_MOE_ROUTER_LIBRARY")
+        use_bundled_router = router_path is None and bundled_router.is_file()
+        if use_bundled_router:
+            router_path = str(bundled_router)
+        default_kernel = (
+            "1"
+            if library_override is None
+            and use_bundled_router
+            and supports_qwen36_rvv_model(self.model_config)
+            else "0"
+        )
         blocked_state = os.environ.get("RVV_GDN_BLOCKED_STATE") == "1"
         prefill_checkpoints = os.environ.get("RVV_GDN_PREFILL_CHECKPOINT") == "1"
         if prefill_checkpoints and (
@@ -120,11 +145,11 @@ class RVVCPUWorker(CPUWorker):
                         prefill_workspace_tokens=prefill_workspace_tokens,
                     )
                 )
-            if os.environ.get("RVV_GDN_DECODE") == "1":
+            if os.environ.get("RVV_GDN_DECODE", default_kernel) == "1":
                 runtime_hooks.enter_context(
                     gdn_decode_dispatch(library, self._rvv_calls)
                 )
-            if fuse_decoder or os.environ.get("RVV_GDN_LAYER") == "1":
+            if fuse_decoder or os.environ.get("RVV_GDN_LAYER", default_kernel) == "1":
                 gdn_bindings = runtime_hooks.enter_context(
                     gdn_layer_dispatch(library, self._rvv_calls)
                 )
@@ -138,7 +163,7 @@ class RVVCPUWorker(CPUWorker):
                         codec=codec,
                     )
                 )
-            if os.environ.get("RVV_ROPE") == "1":
+            if os.environ.get("RVV_ROPE", default_kernel) == "1":
                 runtime_hooks.enter_context(rope_dispatch(library, self._rvv_calls))
             with (
                 model_dispatch(

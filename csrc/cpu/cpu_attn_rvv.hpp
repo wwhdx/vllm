@@ -19,6 +19,10 @@
   #include <riscv_vector.h>
   #include <type_traits>
 
+  #ifdef VLLM_RVV_BF16_ATTN
+bool cpu_has_rvv_bf16_fma();
+  #endif
+
 namespace cpu_attention {
 
   #ifdef VLLM_RVV_BF16_ATTN
@@ -266,7 +270,7 @@ class TileGemmRVV {
     } else {
   #ifdef VLLM_RVV_BF16_ATTN
       if constexpr (std::is_same_v<kv_cache_t, c10::BFloat16>) {
-        if (m_size == 16) {
+        if (m_size == 16 && cpu_has_rvv_bf16_fma()) {
           cpu_attn_rvv_bf16_pv16(a_tile, b_tile, c_tile, HEAD_SIZE_ALIGNMENT,
                                  dynamic_k_size, lda, ldb, ldc, accum_c);
           return;
@@ -333,7 +337,7 @@ class AttentionImpl<ISA::RVV, scalar_t, head_dim, kv_cache_scalar_t> {
                               [[maybe_unused]] int32_t kv_tokens) {
   #ifdef VLLM_RVV_BF16_ATTN
     if constexpr (std::is_same_v<scalar_t, c10::BFloat16>) {
-      if (kv_tokens < 256) return false;
+      if (kv_tokens < 256 || !cpu_has_rvv_bf16_fma()) return false;
       // Check the scaled query once before reusing it across KV blocks.
       constexpr size_t vl = 16;
       auto bits = RVVI(__riscv_vmv_v_x_u32, LMUL_512)(0, vl);

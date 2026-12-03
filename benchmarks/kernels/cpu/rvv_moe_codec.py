@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 
-from benchmarks.kernels.cpu.rvv_linear_backend import small_batch_limit
+from .rvv_linear_backend import small_batch_limit
 
 
 class _CodecMatrix(ctypes.Structure):

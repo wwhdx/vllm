@@ -646,7 +646,7 @@ class EngineArgs:
     shorthand when `quantization` is one of the values in
     `ONLINE_QUANT_SHORTHAND_NAMES`."""
     allow_deprecated_quantization: bool = ModelConfig.allow_deprecated_quantization
-    enforce_eager: bool = ModelConfig.enforce_eager
+    enforce_eager: bool | None = None
     disable_custom_all_reduce: bool = ParallelConfig.disable_custom_all_reduce
     enable_shm_tensor_arena: bool = ParallelConfig.enable_shm_tensor_arena
     language_model_only: bool = MultiModalConfig.language_model_only
@@ -1004,7 +1004,9 @@ class EngineArgs:
             "--allow-deprecated-quantization",
             **model_kwargs["allow_deprecated_quantization"],
         )
-        model_group.add_argument("--enforce-eager", **model_kwargs["enforce_eager"])
+        model_group.add_argument(
+            "--enforce-eager", **(model_kwargs["enforce_eager"] | {"default": None})
+        )
         model_group.add_argument(
             "--enable-return-routed-experts",
             **aux_output_kwargs["enable_return_routed_experts"],
@@ -2045,7 +2047,7 @@ class EngineArgs:
             quantization=self.quantization,
             quantization_config=self.quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
-            enforce_eager=self.enforce_eager,
+            enforce_eager=bool(self.enforce_eager),
             return_sampling_mask=self.return_sampling_mask,
             max_logprobs=self.max_logprobs,
             logprobs_mode=self.logprobs_mode,
@@ -2670,6 +2672,36 @@ class EngineArgs:
             target_model_config=model_config,
             target_parallel_config=parallel_config,
         )
+        if (
+            self.enforce_eager is not False
+            and self.compilation_config.mode is None
+            and parallel_config.worker_cls == "auto"
+            and parallel_config.world_size == parallel_config.data_parallel_size == 1
+            and speculative_config is None
+            and self.kv_transfer_config is None
+            and not self.enable_lora
+            and current_platform.is_cpu()
+            and current_platform.get_cpu_architecture() == CpuArchEnum.RISCV
+        ):
+            from vllm.utils.rvv_qwen36 import (
+                RVV_QWEN36_WORKER,
+                bundled_qwen36_library_paths,
+                supports_qwen36_rvv_hardware,
+                supports_qwen36_rvv_model,
+            )
+
+            library, router = bundled_qwen36_library_paths()
+            if (
+                supports_qwen36_rvv_model(model_config)
+                and library.is_file()
+                and router.is_file()
+                and "RVV_CPU_LIBRARY" not in os.environ
+                and "RVV_MOE_ROUTER_LIBRARY" not in os.environ
+                and supports_qwen36_rvv_hardware(library)
+            ):
+                parallel_config.worker_cls = RVV_QWEN36_WORKER
+                model_config.enforce_eager = True
+                logger.info("Using the bundled Qwen3.6 RVV worker in eager mode.")
         diffusion_config = self.create_diffusion_config()
         watermark_config = self.create_watermark_config()
 

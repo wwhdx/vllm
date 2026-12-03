@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import torch
 
-from benchmarks.kernels.cpu.rvv_linear_backend import (
+from .rvv_linear_backend import (
     reuse_prefill_projection_output,
     small_batch_limit,
 )

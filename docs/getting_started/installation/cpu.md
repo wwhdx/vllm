@@ -105,6 +105,18 @@ VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_VARIANT=cpu VLLM_TARGET_DEVICE=cpu
 
     --8<-- "docs/getting_started/installation/cpu.s390x.inc.md:build-wheel-from-source"
 
+=== "RISC-V (EVB2)"
+
+    To bundle the Qwen3.6 RVV kernels in a CPU wheel for EVB2, set
+    `CMAKE_ARGS="-DVLLM_RVV_VLEN=128 -DVLLM_BUILD_RVV_QWEN36=ON"` for the build.
+    The target requires VLEN 128, Zvbb, and Zvfbfwma.
+
+    The names `vllm/rvv_qwen36.so` and `vllm/rvv_moe_router.so` identify the
+    bundled kernels. vLLM selects the eager RVV worker when both libraries,
+    the CPU, and the BF16 Qwen3.6-35B-A3B text configuration match. Use
+    `--language-model-only` with multimodal checkpoints for this text path.
+    An explicit `--worker-cls` or `--no-enforce-eager` overrides selection.
+
 ## Set up using Docker
 
 ### Pre-built images
