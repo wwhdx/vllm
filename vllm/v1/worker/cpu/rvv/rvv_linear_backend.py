@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Load the standalone RVV prototype for CPU benchmark runs."""
+"""Load the RVV library and bind CPU linear and RMSNorm kernels."""
 
 import ctypes
 import platform
@@ -30,14 +30,14 @@ def reuse_prefill_projection_output(projection, workspace):
 
 def load_library(path: Path) -> ctypes.CDLL:
     if platform.machine() != "riscv64":
-        raise RuntimeError("The RVV prototype requires riscv64")
+        raise RuntimeError("The RVV library requires riscv64")
     isas = [
         line.strip().split("_")
         for line in Path("/proc/cpuinfo").read_text().splitlines()
         if line.startswith("isa") and ":" in line
     ]
     if not isas or not all("zvfbfwma" in isa for isa in isas):
-        raise RuntimeError("The RVV prototype requires Zvfbfwma on all cores")
+        raise RuntimeError("The RVV library requires Zvfbfwma on all cores")
     library = ctypes.CDLL(str(path.resolve()))
     pointers = [ctypes.c_void_p] * 3
     dims = [ctypes.c_long] * 2

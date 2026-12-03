@@ -24,8 +24,8 @@ def main():
 
     import torch
 
-    from benchmarks.kernels.cpu.rvv_linear_backend import bind_rms_norm, load_library
     from vllm.ir.ops import fused_add_rms_norm, rms_norm
+    from vllm.v1.worker.cpu.rvv.rvv_linear_backend import bind_rms_norm, load_library
 
     norm = bind_rms_norm(load_library(args.rvv_library))
     eps = 1e-6

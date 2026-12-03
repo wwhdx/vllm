@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Use the RVV MoE prototype in the offline CPU inference benchmark."""
+"""Bind the RVV MoE expert and routing kernels."""
 
 import ctypes
 from contextlib import ExitStack, contextmanager, nullcontext

@@ -103,7 +103,7 @@ def main():
     rvv_calls: dict[str, int] = {}
     with ExitStack() as stack:
         if args.rvv_library:
-            from benchmarks.kernels.cpu.rvv_linear_backend import (
+            from vllm.v1.worker.cpu.rvv.rvv_linear_backend import (
                 load_library,
                 model_dispatch,
                 rms_norm_dispatch,

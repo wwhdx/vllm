@@ -59,7 +59,7 @@ def main():
     from vllm import _cpu_ops
 
     if args.rvv_library:
-        from benchmarks.kernels.cpu.rvv_linear_backend import RVVLinear, load_library
+        from vllm.v1.worker.cpu.rvv.rvv_linear_backend import RVVLinear, load_library
 
         library = load_library(args.rvv_library)
 

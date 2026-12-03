@@ -4,7 +4,7 @@
 enable_language(C)
 find_package(OpenMP REQUIRED COMPONENTS C)
 
-set(rvv_dir "${CMAKE_SOURCE_DIR}/benchmarks/kernels/cpu")
+set(rvv_dir "${CMAKE_SOURCE_DIR}/csrc/cpu/rvv")
 add_library(rvv_qwen36 SHARED
     "${rvv_dir}/rvv_linear.c"
     "${rvv_dir}/rvv_rms_norm.c"
@@ -37,17 +37,3 @@ target_link_libraries(rvv_moe_router PRIVATE torch_cpu c10)
 
 add_dependencies(_C rvv_qwen36 rvv_moe_router)
 install(TARGETS rvv_qwen36 rvv_moe_router LIBRARY DESTINATION vllm COMPONENT _C)
-install(FILES
-    "${rvv_dir}/rvv_decoder_backend.py"
-    "${rvv_dir}/rvv_gdn_conv_backend.py"
-    "${rvv_dir}/rvv_gdn_recurrent_backend.py"
-    "${rvv_dir}/rvv_linear_backend.py"
-    "${rvv_dir}/rvv_mmap_experts.py"
-    "${rvv_dir}/rvv_moe_backend.py"
-    "${rvv_dir}/rvv_moe_codec.py"
-    "${rvv_dir}/rvv_rope_backend.py"
-    "${rvv_dir}/rvv_sampling_backend.py"
-    "${rvv_dir}/rvv_worker.py"
-    DESTINATION vllm/v1/worker/cpu/rvv
-    COMPONENT _C
-)
