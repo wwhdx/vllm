@@ -88,10 +88,8 @@ def get_attn_isa(
     block_size: int | None = None,
     dtype: torch.dtype | None = None,
 ):
-    # Delegate to _get_attn_isa so the fallback path applies the same arch
-    # gating (e.g. RISC-V RVV is only chosen when the build's hardcoded
-    # VLEN=128 kernel is actually present; on VLEN=256 / scalar hosts it
-    # correctly falls through to vec/vec16).
+    # Match the production dispatch, including the kernels in the installed
+    # CPU extension.
     return _get_attn_isa(
         dtype if dtype is not None else torch.bfloat16,
         block_size if block_size else 32,
@@ -1220,12 +1218,11 @@ def test_varlen_with_paged_kv_normal_neon(
 @pytest.mark.parametrize("num_blocks", NUM_BLOCKS)
 @pytest.mark.parametrize("use_alibi", [False])
 @pytest.mark.parametrize("use_sink", [False])
-@pytest.mark.parametrize("isa", ["rvv"])
 @pytest.mark.skipif(
     current_platform.get_cpu_architecture() != CpuArchEnum.RISCV,
     reason="Not a RISC-V CPU.",
 )
-def test_varlen_with_paged_kv_normal_rvv(
+def test_varlen_with_paged_kv_normal_riscv(
     seq_lens: list[tuple[int, int]],
     num_heads: tuple[int, int],
     head_size: int,
@@ -1236,9 +1233,10 @@ def test_varlen_with_paged_kv_normal_rvv(
     num_blocks: int,
     use_alibi: bool,
     use_sink: bool,
-    isa: str,
     kv_cache_dtype: str,
 ) -> None:
+    isa = _get_attn_isa(dtype, block_size, head_size)
+    assert isa == ("rvv" if torch.ops._C.cpu_attn_has_isa("rvv") else "vec")
     varlen_with_paged_kv(
         seq_lens=seq_lens,
         num_heads=num_heads,
