@@ -2,6 +2,7 @@ served-model-name: qwen36-bf16
 host: 127.0.0.1
 language-model-only: true
 generation-config: vllm
+enable-per-request-metrics: true
 max-model-len: 1152
 max-num-seqs: 4
 max-num-batched-tokens: 1152
