@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Generate CPU attention dispatch switch cases and kernel instantiations."""
 
-import os
+from pathlib import Path
 
 # Head dimensions divisible by 32 (support all ISAs)
 HEAD_DIMS_32 = [32, 64, 96, 128, 160, 192, 224, 256, 512]
@@ -283,12 +283,10 @@ def generate_header_file() -> str:
 
 
 def main():
-    output_path = os.path.join(
-        os.path.dirname(__file__), "cpu_attn_dispatch_generated.h"
-    )
-
-    with open(output_path, "w") as f:
-        f.write(generate_header_file())
+    output_path = Path(__file__).with_name("cpu_attn_dispatch_generated.h")
+    header = generate_header_file().encode("utf-8")
+    if not output_path.is_file() or output_path.read_bytes() != header:
+        output_path.write_bytes(header)
 
 
 if __name__ == "__main__":
