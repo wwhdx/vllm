@@ -887,6 +887,29 @@ Total num prompt tokens:  5000
 Total num output tokens:  1500
 ```
 
+#### EVB2 Prefill and Decode Throughput
+
+For EVB2 performance reports, give **prefill input throughput** and **decode
+output throughput** first. Include the input and output token counts per
+request, concurrency, and whether the workload hit the prefix cache.
+
+- **Prefill throughput** divides the number of input tokens processed by the
+  prefill duration. When using per-request metrics, use the time from scheduling
+  to the first output token as a prefill timing estimate.
+  [Per-request metrics](../features/per_request_metrics.md#response-format)
+- **Decode throughput** divides the number of output tokens after the first
+  token by the time from the first to the last output token. For concurrent
+  requests, count the tokens generated across all requests in the same decode
+  interval and divide by its elapsed wall time. Use the engine's
+  `Avg generation throughput` for an interval with zero prompt throughput and
+  the target number of requests decoding throughout.
+
+The `output tokens/s` summary from `vllm bench throughput` uses the full timed
+workload duration, including prefill. In the 2026-12-08 Qwen3.6-35B-A3B BF16
+run on EVB2, four requests each used 512 input tokens and generated 128 output
+tokens. The workload generated 512 tokens in about 26.63 seconds for
+19.23 output tok/s. The four-request decode interval reached 31.8 output tok/s.
+
 #### VisionArena Benchmark for Vision Language Models
 
 ```bash
