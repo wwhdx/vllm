@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import time
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager
 from copy import deepcopy
+from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -15,7 +16,13 @@ from vllm.compilation.wrapper import compile_model_with_stock_torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    ForwardContext,
+    get_forward_context,
+    override_forward_context,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
@@ -53,7 +60,7 @@ from vllm.v1.worker.cpu.attn_utils import (
     init_kv_cache,
 )
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
-from vllm.v1.worker.cpu.ec_connector import get_ec_connector
+from vllm.v1.worker.cpu.ec_connector import NO_OP_EC_CONNECTOR, get_ec_connector
 from vllm.v1.worker.cpu.encoder_cache import EncoderCache
 from vllm.v1.worker.cpu.input_batch import (
     BatchReqState,
@@ -100,6 +107,22 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor | None
     finished_req_ids: set[str]
     ec_connector_output: ECConnectorOutput | None
+
+
+@dataclass
+class PrefillBuffers:
+    inputs: InputBuffers
+    block_tables: tuple[torch.Tensor, ...]
+    slot_mappings: torch.Tensor
+
+
+@dataclass
+class LayeredPrefill:
+    state: ExecuteModelState
+    context: ForwardContext
+    layers: Generator[str, None, torch.Tensor]
+    next_layer: str
+    layer_times_ns: dict[str, int] = field(default_factory=dict)
 
 
 def sort_batch_req_ids(
@@ -207,6 +230,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         # KV Connector if configured.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
         self.execute_model_state: ExecuteModelState | None = None
+        self._layered_prefill: LayeredPrefill | None = None
+        self._prefill_buffers: PrefillBuffers | None = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
 
@@ -787,13 +812,16 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self,
         scheduler_output: SchedulerOutput,
         batch_req_state: BatchReqState,
+        buffers: InputBuffers | None = None,
     ) -> InputBatch:
+        if buffers is None:
+            buffers = self.input_buffers
         num_tokens = batch_req_state.num_tokens
         assert num_tokens > 0
         req_ids = batch_req_state.req_ids
         num_reqs = len(req_ids)
 
-        is_padding = self.input_buffers.is_padding[:num_tokens]
+        is_padding = buffers.is_padding[:num_tokens]
         if envs.VLLM_MOE_SKIP_PADDING:
             is_padding.fill_(False)
 
@@ -810,14 +838,14 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         )
         cu_num_logits_np = cu_num_logits.numpy()
 
-        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        query_start_loc = buffers.query_start_loc[: num_reqs + 1]
         query_start_loc_np = query_start_loc.numpy()
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1:])
 
         if batch_req_state.has_prefill:
             prepare_prefill_inputs(
-                self.input_buffers.input_ids,
+                buffers.input_ids,
                 self.req_states.next_prefill_tokens,
                 idx_mapping,
                 query_start_loc,
@@ -830,12 +858,12 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             idx_mapping,
             query_start_loc,
             self.req_states.num_computed_tokens,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
+            buffers.positions,
+            buffers.seq_lens,
         )
-        seq_lens = self.input_buffers.seq_lens[:num_reqs]
+        seq_lens = buffers.seq_lens[:num_reqs]
         logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
+            buffers.input_ids,
             idx_mapping,
             self.req_states.last_sampled_tokens,
             query_start_loc,
@@ -885,8 +913,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             prefill_runs_as_decode_np=batch_req_state.prefill_runs_as_decode_np,
             decode_graph_eligible=batch_req_state.decode_graph_eligible,
             max_seq_len_np=batch_req_state.max_seq_len_np,
-            input_ids=self.input_buffers.input_ids[:num_tokens],
-            positions=self.input_buffers.positions[:num_tokens],
+            input_ids=buffers.input_ids[:num_tokens],
+            positions=buffers.positions[:num_tokens],
             is_padding=is_padding,
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
@@ -899,18 +927,21 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         )
 
     def prepare_attn(
-        self, input_batch: InputBatch
+        self, input_batch: InputBatch, buffers: PrefillBuffers | None = None
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         block_tables = self.block_tables.gather_block_tables(
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
+            out=buffers.block_tables if buffers is not None else None,
             num_computed_tokens=self.req_states.num_computed_tokens,
+            cache_input_rows=not input_batch.has_prefill and input_batch.num_reqs <= 8,
         )
         slot_mappings = self.block_tables.compute_slot_mappings(
             input_batch.idx_mapping,
             input_batch.query_start_loc,
             input_batch.positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
+            out=buffers.slot_mappings if buffers is not None else None,
         )
         return block_tables, slot_mappings
 
@@ -992,6 +1023,66 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def supports_layered_prefill(self) -> bool:
+        model_supports = getattr(self.model, "supports_layered_prefill", None)
+        return (
+            model_supports is not None
+            and self.kv_connector is NO_OP_KV_CONNECTOR
+            and self.ec_connector is NO_OP_EC_CONNECTOR
+            and self.fast_prefill is None
+            and self.lora_config is None
+            and not self.is_pooling_model
+            and self.is_first_pp_rank
+            and self.is_last_pp_rank
+            and self.model_config.enforce_eager
+            and model_supports()
+        )
+
+    def _get_prefill_buffers(self) -> PrefillBuffers:
+        if self._prefill_buffers is None:
+            # Keep the paused batch's tensor views live across decode steps.
+            buffers = self.input_buffers
+            self._prefill_buffers = PrefillBuffers(
+                InputBuffers(buffers.max_num_reqs, buffers.max_num_tokens, self.device),
+                tuple(
+                    torch.empty_like(t) for t in self.block_tables.input_block_tables
+                ),
+                torch.empty_like(self.block_tables.slot_mappings),
+            )
+        return self._prefill_buffers
+
+    @torch.inference_mode()
+    def advance_layered_prefill(self, budget_ns: int) -> bool:
+        job = self._layered_prefill
+        assert job is not None and self.execute_model_state is None
+        deadline = time.perf_counter_ns() + budget_ns
+        ran_layer = False
+        with override_forward_context(job.context):
+            while True:
+                start = time.perf_counter_ns()
+                kind = job.next_layer
+                estimate = job.layer_times_ns.get(kind, 0)
+                if budget_ns and ran_layer and start + estimate >= deadline:
+                    return False
+                try:
+                    job.next_layer = next(job.layers)
+                except StopIteration as finished:
+                    self.execute_model_state = job.state._replace(
+                        hidden_states=finished.value
+                    )
+                    self._layered_prefill = None
+                    return True
+                elapsed = time.perf_counter_ns() - start
+                job.layer_times_ns[kind] = (
+                    (estimate + elapsed) // 2 if estimate else elapsed
+                )
+                ran_layer = True
+
+    def discard_layered_prefill(self) -> None:
+        if self._layered_prefill is not None:
+            self._layered_prefill.layers.close()
+            self._layered_prefill = None
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1002,7 +1093,14 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        *,
+        layered_prefill: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        prefill_buffers = None
+        if layered_prefill:
+            assert not dummy_run and self.supports_layered_prefill()
+            assert self._layered_prefill is None and self.execute_model_state is None
+            prefill_buffers = self._get_prefill_buffers()
         if not dummy_run:
             self.update_pp_decode_requests()
             self.finish_requests(scheduler_output)
@@ -1053,8 +1151,14 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output, dummy_run=False
             )
             assert batch_req_state is not None
-            input_batch = self.prepare_inputs(scheduler_output, batch_req_state)
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            input_batch = self.prepare_inputs(
+                scheduler_output,
+                batch_req_state,
+                prefill_buffers.inputs if prefill_buffers is not None else None,
+            )
+            block_tables, slot_mappings = self.prepare_attn(
+                input_batch, prefill_buffers
+            )
             self.model_state.preprocess_state(
                 input_batch,
                 block_tables,
@@ -1148,8 +1252,30 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             is_padding=input_batch.is_padding,
         ):
             self.kv_connector.pre_forward(scheduler_output, input_batch)
-            model_output = self.model(**model_inputs)
+            if layered_prefill:
+                # The model's RoPE position buffer can also be reused by decode.
+                positions = model_inputs["positions"]
+                if positions is not input_batch.positions:
+                    positions = positions.clone()
+                layers = self.model.iter_prefill_layers(
+                    model_inputs["input_ids"], positions, model_inputs["inputs_embeds"]
+                )
+                self._layered_prefill = LayeredPrefill(
+                    ExecuteModelState(
+                        input_batch,
+                        None,
+                        scheduler_output.finished_req_ids,
+                        ec_connector_output,
+                    ),
+                    get_forward_context(),
+                    layers,
+                    next(layers),
+                )
+            else:
+                model_output = self.model(**model_inputs)
         self.kv_connector.finish_forward()
+        if layered_prefill:
+            return None
 
         if self.is_last_pp_rank:
             assert isinstance(model_output, torch.Tensor)
@@ -1313,6 +1439,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release CPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        self.discard_layered_prefill()
+        self._prefill_buffers = None
         set_offloader(None)
         self.fast_prefill = None
         if self.pooling_runner is not None:

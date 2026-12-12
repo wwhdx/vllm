@@ -32,5 +32,4 @@ export RVV_GDN_PREFILL_CHECKPOINT=1 RVV_LM_HEAD_CODEC=1
 
 export VLLM_LOGGING_STREAM=ext://sys.stderr
 
-summary=$(.venv/bin/python -P -B -u "$script_dir/bench-qwen36-evb2-offline.py" "$@")
-printf '%s\n' "$summary"
+exec .venv/bin/python -P -B -u "$script_dir/bench-qwen36-evb2-offline.py" "$@"

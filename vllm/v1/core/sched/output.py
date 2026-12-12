@@ -267,6 +267,9 @@ class SchedulerOutput:
     # Set only in async scheduling case.
     has_structured_output_requests: bool = False
 
+    # Publish newly computed prefixes only after every layer has finished.
+    defer_prefill_cache: bool = False
+
     # Whether the scheduled requests have all the output tokens they
     # need to perform grammar bitmask computation.
     pending_structured_output_tokens: bool = False

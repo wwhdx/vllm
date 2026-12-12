@@ -25,7 +25,8 @@ static int decode_block(
     rvv_topk_fn route, long batch, const rvv_expert_codec* codec,
     const rvv_expert_packed_codec* matrices,
     const rvv_expert_compact_codec* compact,
-    const rvv_expert_tile_codec* tiles, __bf16* workspace) {
+    const rvv_expert_tile_codec* tiles,
+    const rvv_gdn_projection_codec* projections, __bf16* workspace) {
   const long hidden = 2048;
   const void* const* gdn = p->gdn;
   const void* const* moe = p->moe;
@@ -35,17 +36,11 @@ static int decode_block(
   __bf16* attention = workspace + 2 * elements;
   rvv_gemma_rms_norm_bf16(x, residual, p->norm[0], normed, residual_input,
                           batch, hidden, p->eps_input, p->fp_input);
-  const int updated = batch == 1
-      ? rvv_gdn_layer_bf16(
-            normed, gdn[0], gdn[1], gdn[2], gdn[3], gdn[4], gdn[5], gdn[6],
-            tables[0], p->conv, p->state, slots, attention, hidden, 16, 32, 128,
-            p->slot_count, p->conv_stride, p->conv_channels, p->conv_time,
-            p->state_stride, p->fp_gate, p->eps_gate)
-      : rvv_gdn_batch_bf16(
-            normed, gdn[0], gdn[1], gdn[2], gdn[3], gdn[4], gdn[5], gdn[6],
-            tables[0], p->conv, p->state, slots, attention, hidden, 16, 32, 128,
-            p->slot_count, p->conv_stride, p->conv_channels, p->conv_time,
-            p->state_stride, p->fp_gate, batch, p->eps_gate);
+  const int updated = rvv_gdn_decode_layer_bf16(
+      normed, gdn[0], gdn[1], gdn[2], gdn[3], gdn[4], gdn[5], gdn[6],
+      tables[0], p->conv, p->state, slots, attention, hidden, 16, 32, 128,
+      p->slot_count, p->conv_stride, p->conv_channels, p->conv_time,
+      p->state_stride, p->fp_gate, batch, p->eps_gate, projections);
   if (!updated) return 0;
   rvv_gemma_rms_norm_bf16(
       attention, residual ? residual_input : x, p->norm[1], normed, residual_out,
@@ -113,7 +108,7 @@ int rvv_gdn_moe_decoder_bf16(
   };
   __bf16 workspace[3 * 2048];
   return decode_block(x, residual, out, residual_out, &plan, tables, slot, route,
-                      1, NULL, NULL, NULL, NULL, workspace);
+                      1, NULL, NULL, NULL, NULL, NULL, workspace);
 }
 
 // A positive result counts completed blocks. A negative result identifies
@@ -125,7 +120,8 @@ static int decode_chain(
     const rvv_expert_codec* const* codecs,
     const rvv_expert_packed_codec* const* packed_codecs,
     const rvv_expert_compact_codec* const* compact_codecs,
-    const rvv_expert_tile_codec* const* tile_codecs) {
+    const rvv_expert_tile_codec* const* tile_codecs,
+    const rvv_gdn_projection_codec* projections) {
   for (long i = 0; i < count; ++i) {
     for (long row = 0; row < batch; ++row) {
       const int32_t slot = slots[i][row];
@@ -157,7 +153,9 @@ static int decode_chain(
         : matrices != NULL ? &matrices->codec : codecs != NULL ? codecs[i] : NULL;
     const int status = decode_block(input, residual, dst, res, plans + i, tables,
                                     slots[i], route, batch, codec, matrices,
-                                    compact, tiles, workspace + 4 * elements);
+                                    compact, tiles,
+                                    projections != NULL ? projections + i : NULL,
+                                    workspace + 4 * elements);
     if (status == 0) {
       if (i > 0) {
         memcpy(out, input, bytes);
@@ -186,7 +184,7 @@ int rvv_gdn_moe_chain_bf16(
     const decoder_plan* plans, const void* const* tables,
     const int32_t* const* slots, rvv_topk_fn route, long count) {
   return decode_chain(input, residual, out, residual_out, plans, tables, slots,
-                      route, count, 1, NULL, NULL, NULL, NULL);
+                      route, count, 1, NULL, NULL, NULL, NULL, NULL);
 }
 
 int rvv_gdn_moe_chain_batch_bf16(
@@ -195,7 +193,7 @@ int rvv_gdn_moe_chain_batch_bf16(
     const int32_t* const* slots, rvv_topk_fn route, long count, long batch) {
   if (batch < 2 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
   return decode_chain(input, residual, out, residual_out, plans, tables, slots,
-                      route, count, batch, NULL, NULL, NULL, NULL);
+                      route, count, batch, NULL, NULL, NULL, NULL, NULL);
 }
 
 #if defined(__riscv_zvbb)
@@ -206,7 +204,7 @@ int rvv_gdn_moe_chain_codec_bf16(
     const rvv_expert_codec* const* codecs) {
   if (batch < 1 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
   return decode_chain(input, residual, out, residual_out, plans, tables, slots,
-                      route, count, batch, codecs, NULL, NULL, NULL);
+                      route, count, batch, codecs, NULL, NULL, NULL, NULL);
 }
 
 int rvv_gdn_moe_chain_packed_codec_bf16(
@@ -216,7 +214,7 @@ int rvv_gdn_moe_chain_packed_codec_bf16(
     const rvv_expert_packed_codec* const* packed_codecs) {
   if (batch < 1 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
   return decode_chain(input, residual, out, residual_out, plans, tables, slots,
-                      route, count, batch, NULL, packed_codecs, NULL, NULL);
+                      route, count, batch, NULL, packed_codecs, NULL, NULL, NULL);
 }
 
 int rvv_gdn_moe_chain_compact_codec_bf16(
@@ -226,7 +224,7 @@ int rvv_gdn_moe_chain_compact_codec_bf16(
     const rvv_expert_compact_codec* const* compact_codecs) {
   if (batch < 1 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
   return decode_chain(input, residual, out, residual_out, plans, tables, slots,
-                      route, count, batch, NULL, NULL, compact_codecs, NULL);
+                      route, count, batch, NULL, NULL, compact_codecs, NULL, NULL);
 }
 
 int rvv_gdn_moe_chain_tile_codec_bf16(
@@ -236,6 +234,29 @@ int rvv_gdn_moe_chain_tile_codec_bf16(
     const rvv_expert_tile_codec* const* tile_codecs) {
   if (batch < 1 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
   return decode_chain(input, residual, out, residual_out, plans, tables, slots,
-                      route, count, batch, NULL, NULL, NULL, tile_codecs);
+                      route, count, batch, NULL, NULL, NULL, tile_codecs, NULL);
+}
+
+enum {
+  RVV_EXPERT_ROWS = 1,
+  RVV_EXPERT_PACKED = 2,
+  RVV_EXPERT_COMPACT = 3,
+  RVV_EXPERT_TILE = 4,
+};
+
+int rvv_gdn_moe_chain_projection_codec_bf16(
+    const __bf16* input, const __bf16* residual, __bf16* out, __bf16* residual_out,
+    const decoder_plan* plans, const void* const* tables,
+    const int32_t* const* slots, rvv_topk_fn route, long count, long batch,
+    const void* expert_codecs, long expert_layout,
+    const rvv_gdn_projection_codec* projections) {
+  if (batch < 1 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
+  return decode_chain(input, residual, out, residual_out, plans, tables, slots,
+                      route, count, batch,
+                      expert_layout == RVV_EXPERT_ROWS ? expert_codecs : NULL,
+                      expert_layout == RVV_EXPERT_PACKED ? expert_codecs : NULL,
+                      expert_layout == RVV_EXPERT_COMPACT ? expert_codecs : NULL,
+                      expert_layout == RVV_EXPERT_TILE ? expert_codecs : NULL,
+                      projections);
 }
 #endif

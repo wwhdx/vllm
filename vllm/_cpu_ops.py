@@ -953,7 +953,9 @@ def cpu_attn_reshape_and_cache(
     k_scale: float = 1.0,
     v_scale: float = 1.0,
     kv_cache_dtype: str = "auto",
+    tiled_kv: bool = False,
 ) -> None:
+    layout = (True,) if tiled_kv else ()
     torch.ops._C.cpu_attn_reshape_and_cache(
         key,
         value,
@@ -964,6 +966,7 @@ def cpu_attn_reshape_and_cache(
         k_scale,
         v_scale,
         kv_cache_dtype,
+        *layout,
     )
 
 
@@ -986,7 +989,9 @@ def cpu_attention_with_kv_cache(
     k_scale: float = 1.0,
     v_scale: float = 1.0,
     kv_cache_dtype: str = "auto",
+    tiled_kv: bool = False,
 ) -> None:
+    layout = (True,) if tiled_kv else ()
     torch.ops._C.cpu_attention_with_kv_cache(
         query,
         key_cache,
@@ -1006,6 +1011,7 @@ def cpu_attention_with_kv_cache(
         k_scale,
         v_scale,
         kv_cache_dtype,
+        *layout,
     )
 
 

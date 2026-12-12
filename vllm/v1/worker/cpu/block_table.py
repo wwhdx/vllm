@@ -59,6 +59,9 @@ class CPUBlockTables:
             torch.zeros_like(block_table) for block_table in self.block_tables
         ]
         self._num_dirty_rows = 0
+        self._gathered_rows: (
+            tuple[tuple[int, bytes], tuple[torch.Tensor, ...]] | None
+        ) = None
         self.slot_mappings = torch.zeros(
             self.num_kv_cache_groups,
             self.max_num_batched_tokens,
@@ -72,6 +75,8 @@ class CPUBlockTables:
         new_block_ids: tuple[list[int], ...],
         overwrite: bool,
     ) -> None:
+        if overwrite or any(new_block_ids):
+            self._gathered_rows = None
         for i in range(self.num_kv_cache_groups):
             start = self.num_blocks_np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]
@@ -93,6 +98,8 @@ class CPUBlockTables:
         num_reqs_padded: int,
         out: tuple[torch.Tensor, ...] | None = None,
         num_computed_tokens: torch.Tensor | None = None,
+        *,
+        cache_input_rows: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Gather the batch's block-table rows into the forward-pass tables.
 
@@ -103,9 +110,19 @@ class CPUBlockTables:
         reused, while attention kernels can still load them as part of a KV
         tile that straddles the window start: masked-out NaN in such a tile
         propagates into the output.
+
+        For read-only decode tables, cache_input_rows reuses the gathered
+        rows while the request order and block assignments stay the same.
         """
         if self.num_kv_cache_groups == 0:
             return ()
+        cache_key = None
+        if cache_input_rows and out is None and not self.has_sliding_window_groups:
+            cache_key = (num_reqs_padded, idx_mapping.numpy().tobytes())
+            cached = self._gathered_rows
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+        self._gathered_rows = None
         mask_sliding_window = (
             self.has_sliding_window_groups and num_computed_tokens is not None
         )
@@ -140,12 +157,16 @@ class CPUBlockTables:
                 output[:num_reqs].masked_fill_(
                     block_indices.unsqueeze(0) < num_masked_blocks.unsqueeze(1), 0
                 )
-        return tuple(block_table[:num_reqs_padded] for block_table in out)
+        rows = tuple(block_table[:num_reqs_padded] for block_table in out)
+        if cache_key is not None:
+            self._gathered_rows = (cache_key, rows)
+        return rows
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         # Zero the rows so dummy runs write mamba state to the reserved null
         # block rather than through the previous real step's (stale) block
         # ids, which may point at blocks since freed and reallocated.
+        self._gathered_rows = None
         num_rows = max(num_reqs, self._num_dirty_rows)
         for block_table in self.input_block_tables:
             block_table[:num_rows].zero_()

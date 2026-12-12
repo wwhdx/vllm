@@ -4,6 +4,8 @@
 """Optional lossless weights for the RVV benchmark paths."""
 
 import ctypes
+import mmap
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -53,15 +55,49 @@ def _require_codec_support(library):
         raise ValueError("Build the RVV weight codec with Zvbb enabled")
 
 
-def _encode_matrix(weight, plan, encode, limit):
+def _codec_huge_page_size() -> int:
+    if not hasattr(mmap, "MADV_HUGEPAGE"):
+        return 0
+    try:
+        return int(
+            Path("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size").read_text()
+        )
+    except (OSError, ValueError):
+        return 0
+
+
+def _expert_codec_page_size() -> int:
+    if os.environ.get("RVV_MOE_CODEC_THP") != "1":
+        return 0
+    return _codec_huge_page_size()
+
+
+def _codec_payload(size: int, page_size: int) -> torch.Tensor:
+    if page_size > mmap.PAGESIZE and size >= page_size:
+        try:
+            buf = mmap.mmap(
+                -1, size + page_size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+            )
+            base = ctypes.addressof(ctypes.c_ubyte.from_buffer(buf))
+            buf.madvise(mmap.MADV_HUGEPAGE)
+            # frombuffer owns a reference to the mapping for the tensor lifetime.
+            return torch.frombuffer(
+                buf, dtype=torch.uint8, count=size, offset=-base % page_size
+            )
+        except OSError:
+            pass
+    return torch.empty(size, dtype=torch.uint8)
+
+
+def _encode_matrix(weight, plan, encode, limit, *, page_size: int = 0):
     cols = weight.size(-1)
     rows = weight.numel() // cols
     headers = torch.empty((rows, cols // 64), dtype=torch.uint8)
     offsets = torch.empty(rows + 1, dtype=torch.int64)
     size = plan(weight.data_ptr(), headers.data_ptr(), offsets.data_ptr(), rows, cols)
-    if size + headers.nbytes + offsets.nbytes >= limit:
+    if not size or size + headers.nbytes + offsets.nbytes >= limit:
         return ()
-    payload = torch.empty(size, dtype=torch.uint8)
+    payload = _codec_payload(size, page_size)
     encode(
         weight.data_ptr(),
         headers.data_ptr(),
@@ -73,36 +109,65 @@ def _encode_matrix(weight, plan, encode, limit):
     return headers, payload, offsets
 
 
-def bind_lm_head_codec(library, calls):
+def _bind_weight_codec(plan, encode):
+    plan.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_long] * 2
+    plan.restype = ctypes.c_uint64
+    encode.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_long] * 2
+    encode.restype = None
+
+    def prepare(weight):
+        buffers = _encode_matrix(weight, plan, encode, weight.nbytes * 9 // 10)
+        if not buffers:
+            return None
+        return _CodecMatrix(*(tensor.data_ptr() for tensor in buffers)), buffers
+
+    return prepare
+
+
+def bind_packed_weight_codec(library):
     _require_codec_support(library)
+    return _bind_weight_codec(
+        library.rvv_plan_12bit_weights, library.rvv_encode_packed_gate_32
+    )
+
+
+def bind_lm_head_codec(library, calls):
+    encode = bind_packed_weight_codec(library)
+    plan_tiles = getattr(library, "rvv_plan_lm_head_tiles", None)
+    encode_tiles = getattr(library, "rvv_encode_lm_head_tiles", None)
+    if plan_tiles is not None and encode_tiles is not None:
+        encode_direct = _bind_weight_codec(plan_tiles, encode_tiles)
+    else:
+        encode_direct = None
     gemv = library.rvv_lm_head_gemv_codec
     gemm = library.rvv_lm_head_gemm_codec
     gemv.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_long] * 2
     gemm.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_long] * 3
     gemv.restype = gemm.restype = None
-    plan = library.rvv_plan_12bit_weights
-    plan.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_long] * 2
-    plan.restype = ctypes.c_uint64
-    encode = library.rvv_encode_packed_gate_32
-    encode.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_long] * 2
-    encode.restype = None
 
-    def prepare(raw, packed):
-        if raw.k != 2048 or raw.n % 16:
-            return None
-        matrices = {}
-        for batch, weight in (
-            (1, raw.weight),
-            (4, packed.weight.view(-1, raw.k * 16)),
-        ):
-            buffers = _encode_matrix(weight, plan, encode, weight.nbytes * 9 // 10)
-            if buffers:
-                descriptor = _CodecMatrix(*(tensor.data_ptr() for tensor in buffers))
-                matrices[batch] = (descriptor, buffers)
+    def prepare(raw, make_packed, *, direct):
+        if raw.k != 2048 or not raw.n or raw.n % 16:
+            return None, make_packed()
+        tile_elements = raw.k * 16
+        if direct and encode_direct is not None:
+            # The view supplies the codec dimensions. The native encoder
+            # transposes each block as it reads the row-major weights.
+            batch_matrix = encode_direct(raw.weight.view(-1, tile_elements))
+            packed = None if batch_matrix is not None else make_packed()
+            if packed is None:
+                key = "rvv_lm_head_saved_packed_bytes"
+                calls[key] = calls.get(key, 0) + raw.weight.nbytes
+        else:
+            packed = make_packed()
+            batch_matrix = encode(packed.weight.view(-1, tile_elements))
+
+        single_matrix = encode(raw.weight)
+        for matrix in (single_matrix, batch_matrix):
+            if matrix is not None:
                 key = "rvv_lm_head_codec_bytes"
-                calls[key] = calls.get(key, 0) + sum(t.nbytes for t in buffers)
-        if not matrices:
-            return None
+                calls[key] = calls.get(key, 0) + sum(t.nbytes for t in matrix[1])
+        if single_matrix is None and batch_matrix is None:
+            return None, packed
 
         def project(x):
             if (
@@ -113,12 +178,17 @@ def bind_lm_head_codec(library, calls):
             ):
                 return None
             rows = x.numel() // raw.k
-            # Two and four rows use the same packed GEMM weights.
-            matrix = matrices.get(4 if rows == 2 else rows)
+            shape = (*x.shape[:-1], raw.n)
+            if rows == 0:
+                return x.new_empty(shape)
+            if rows == 1:
+                matrix = single_matrix
+            else:
+                matrix = batch_matrix if packed is None or rows <= 8 else None
             if matrix is None:
                 return None
             x = x.contiguous()
-            out = torch.empty((*x.shape[:-1], raw.n), dtype=x.dtype, device=x.device)
+            out = x.new_empty(shape)
             descriptor, _ = matrix
             args = (x.data_ptr(), ctypes.byref(descriptor), out.data_ptr())
             if rows == 1:
@@ -129,7 +199,7 @@ def bind_lm_head_codec(library, calls):
             calls[key] = calls.get(key, 0) + 1
             return out
 
-        return project
+        return project, packed
 
     return prepare
 
@@ -148,6 +218,7 @@ class ExpertCodec:
         self.max_batch = small_batch_limit(library)
         self.compact_gate = compact_gate
         self.compact_down = compact_down
+        self.payload_page_size = _expert_codec_page_size()
         self.storage = {}
         self._packed_weights = {}
         self.plan = library.rvv_plan_12bit_weights
@@ -204,7 +275,13 @@ class ExpertCodec:
     def _encode(self, weight, *, tile_kind=None):
         limit = weight.nbytes * 9 // 10 if tile_kind else weight.nbytes
         encode = self.encode_tiles if tile_kind else self.encode
-        buffers = _encode_matrix(weight, self.plan, encode, limit)
+        buffers = _encode_matrix(
+            weight,
+            self.plan,
+            encode,
+            limit,
+            page_size=self.payload_page_size if tile_kind is None else 0,
+        )
         if not buffers:
             return buffers
         key = (

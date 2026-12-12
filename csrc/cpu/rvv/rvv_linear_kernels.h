@@ -54,6 +54,91 @@ static inline uint16_t bf16_bits(__bf16 value) {
   return bits;
 }
 
+// The weight pointer starts at the first K element of this block.
+static inline __attribute__((always_inline)) void gemm_bf16_tile_row_block(
+    const __bf16* x, const __bf16* weight, __bf16* out, long k, long n,
+    long tile, size_t vl, long start, long end, long rows, float* partial) {
+  const vfloat32m4_t zero = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+  vfloat32m4_t c0 = start ? __riscv_vle32_v_f32m4(partial, vl) : zero;
+  vfloat32m4_t c1 = start && rows >= 2
+      ? __riscv_vle32_v_f32m4(partial + tile, vl) : zero;
+  vfloat32m4_t c2 = start && rows >= 3
+      ? __riscv_vle32_v_f32m4(partial + 2 * tile, vl) : zero;
+  vfloat32m4_t c3 = start && rows >= 4
+      ? __riscv_vle32_v_f32m4(partial + 3 * tile, vl) : zero;
+  for (long i = start; i < end; ++i) {
+    const vbfloat16m2_t w =
+        __riscv_vle16_v_bf16m2(weight + (i - start) * tile, vl);
+    c0 = __riscv_vfwmaccbf16_vf_f32m4(c0, x[i], w, vl);
+    if (rows >= 2) c1 = __riscv_vfwmaccbf16_vf_f32m4(c1, x[k + i], w, vl);
+    if (rows >= 3) c2 = __riscv_vfwmaccbf16_vf_f32m4(c2, x[2 * k + i], w, vl);
+    if (rows >= 4) c3 = __riscv_vfwmaccbf16_vf_f32m4(c3, x[3 * k + i], w, vl);
+  }
+  if (end < k) {
+    __riscv_vse32_v_f32m4(partial, c0, vl);
+    if (rows >= 2) __riscv_vse32_v_f32m4(partial + tile, c1, vl);
+    if (rows >= 3) __riscv_vse32_v_f32m4(partial + 2 * tile, c2, vl);
+    if (rows >= 4) __riscv_vse32_v_f32m4(partial + 3 * tile, c3, vl);
+    return;
+  }
+  __riscv_vse16_v_bf16m2(out, __riscv_vfncvtbf16_f_f_w_bf16m2(c0, vl), vl);
+  if (rows >= 2)
+    __riscv_vse16_v_bf16m2(out + n, __riscv_vfncvtbf16_f_f_w_bf16m2(c1, vl), vl);
+  if (rows >= 3)
+    __riscv_vse16_v_bf16m2(out + 2 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c2, vl), vl);
+  if (rows >= 4)
+    __riscv_vse16_v_bf16m2(out + 3 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c3, vl), vl);
+}
+
+#if defined(RVV_TARGET_EVB2)
+static inline void gemm_bf16_tile_seven_rows(const __bf16* x,
+                                             const __bf16* weight, __bf16* out,
+                                             long k, long n, size_t vl) {
+  enum { tile = 16 };
+  vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+  vfloat32m4_t c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0;
+  for (long i = 0; i < k; ++i) {
+    const vbfloat16m2_t w = __riscv_vle16_v_bf16m2(weight + i * tile, vl);
+    c0 = __riscv_vfwmaccbf16_vf_f32m4(c0, x[i], w, vl);
+    c1 = __riscv_vfwmaccbf16_vf_f32m4(c1, x[k + i], w, vl);
+    c2 = __riscv_vfwmaccbf16_vf_f32m4(c2, x[2 * k + i], w, vl);
+    c3 = __riscv_vfwmaccbf16_vf_f32m4(c3, x[3 * k + i], w, vl);
+    c4 = __riscv_vfwmaccbf16_vf_f32m4(c4, x[4 * k + i], w, vl);
+    c5 = __riscv_vfwmaccbf16_vf_f32m4(c5, x[5 * k + i], w, vl);
+    c6 = __riscv_vfwmaccbf16_vf_f32m4(c6, x[6 * k + i], w, vl);
+  }
+  __riscv_vse16_v_bf16m2(out, __riscv_vfncvtbf16_f_f_w_bf16m2(c0, vl), vl);
+  __riscv_vse16_v_bf16m2(out + n, __riscv_vfncvtbf16_f_f_w_bf16m2(c1, vl), vl);
+  __riscv_vse16_v_bf16m2(out + 2 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c2, vl),
+                         vl);
+  __riscv_vse16_v_bf16m2(out + 3 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c3, vl),
+                         vl);
+  __riscv_vse16_v_bf16m2(out + 4 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c4, vl),
+                         vl);
+  __riscv_vse16_v_bf16m2(out + 5 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c5, vl),
+                         vl);
+  __riscv_vse16_v_bf16m2(out + 6 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c6, vl),
+                         vl);
+}
+
+static inline void gemm_bf16_tile_eight_rows(const __bf16* x,
+                                             const __bf16* weight, __bf16* out,
+                                             long k, long n, size_t vl) {
+  enum { tile = 16, block = 256 };
+  // Both row groups reuse the same 8 KiB slice while it is in L1.
+  // Store full FP32 accumulators at the boundary to preserve the K order.
+  float first[4 * tile], second[4 * tile];
+  for (long start = 0; start < k; start += block) {
+    const long end = k - start < block ? k : start + block;
+    const __bf16* block_weight = weight + start * tile;
+    gemm_bf16_tile_row_block(x, block_weight, out, k, n, tile, vl,
+                            start, end, 4, first);
+    gemm_bf16_tile_row_block(x + 4 * k, block_weight, out + 4 * n, k, n, tile, vl,
+                            start, end, 4, second);
+  }
+}
+#endif
+
 // Activation rows share each loaded weight vector and accumulate in FP32.
 static inline void gemm_bf16_tile_rows(const __bf16* x, const __bf16* weights,
                                        __bf16* out, long m, long k, long n,
@@ -61,9 +146,26 @@ static inline void gemm_bf16_tile_rows(const __bf16* x, const __bf16* weights,
                                        bool prefer_five_rows) {
   const size_t vl = n - col < tile ? n - col : tile;
   long row = 0;
+#if defined(RVV_TARGET_EVB2)
+  if (m == 7 && tile == 16) {
+    gemm_bf16_tile_seven_rows(x, weights, out + col, k, n, vl);
+    return;
+  }
+  // The K blocks pay off for the GDN and attention projection sizes.
+  if (m == 8 && tile == 16 && k >= 2048 && n >= 2048 && n <= 12288) {
+    gemm_bf16_tile_eight_rows(x, weights, out + col, k, n, vl);
+    return;
+  }
+  // Keep the five or six accumulators in registers for one pass over K.
+  const bool six_row_batch = m == 6 && tile == 16;
+  prefer_five_rows = prefer_five_rows || (m == 5 && tile == 16);
+#else
+  const bool six_row_batch = false;
+#endif
   // Six rows reduce packed-weight passes while preserving the FP32 FMA order.
-  if (!prefer_five_rows &&
-      (m == 12 || m == 16 || m == 24 || m == 48 || m == 64)) {
+  if (six_row_batch ||
+      (!prefer_five_rows &&
+       (m == 12 || m == 16 || m == 24 || m == 48 || m == 64))) {
     for (; row + 6 <= m; row += 6) {
       const __bf16* a = x + row * k;
       vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
@@ -119,24 +221,8 @@ static inline void gemm_bf16_tile_rows(const __bf16* x, const __bf16* weights,
                            vl);
   }
   for (; row + 4 <= m; row += 4) {
-    const __bf16* a = x + row * k;
-    vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-    vfloat32m4_t c1 = c0, c2 = c0, c3 = c0;
-    for (long i = 0; i < k; ++i) {
-      vbfloat16m2_t w = __riscv_vle16_v_bf16m2(weights + i * tile, vl);
-      c0 = __riscv_vfwmaccbf16_vf_f32m4(c0, a[i], w, vl);
-      c1 = __riscv_vfwmaccbf16_vf_f32m4(c1, a[k + i], w, vl);
-      c2 = __riscv_vfwmaccbf16_vf_f32m4(c2, a[2 * k + i], w, vl);
-      c3 = __riscv_vfwmaccbf16_vf_f32m4(c3, a[3 * k + i], w, vl);
-    }
-    __bf16* dst = out + row * n + col;
-    __riscv_vse16_v_bf16m2(dst, __riscv_vfncvtbf16_f_f_w_bf16m2(c0, vl), vl);
-    __riscv_vse16_v_bf16m2(dst + n, __riscv_vfncvtbf16_f_f_w_bf16m2(c1, vl),
-                           vl);
-    __riscv_vse16_v_bf16m2(dst + 2 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c2, vl),
-                           vl);
-    __riscv_vse16_v_bf16m2(dst + 3 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c3, vl),
-                           vl);
+    gemm_bf16_tile_row_block(x + row * k, weights, out + row * n + col, k, n,
+                            tile, vl, 0, k, 4, NULL);
   }
   // Reuse each load across the tail rows while preserving the FP32 FMA order.
   // The three-row EVB2 QKVZ test fell from 627 to 447 us.

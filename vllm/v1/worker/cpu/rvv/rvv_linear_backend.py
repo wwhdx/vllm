@@ -8,11 +8,16 @@ import platform
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import local
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import torch
 
+if TYPE_CHECKING:
+    from .rvv_pacc_backend import PACCLinearBackend
+
 _prefill_projection_scope = local()
+_gated_norm_scope = local()
 
 
 @contextmanager
@@ -23,9 +28,20 @@ def reuse_prefill_projection_output(projection, workspace):
         (projection, workspace) if previous is None else (None, None)
     )
     try:
-        yield
+        yield previous is None
     finally:
         _prefill_projection_scope.active = previous
+
+
+@contextmanager
+def normalize_gdn_output_inplace(output):
+    """Allow the GDN layer to overwrite its private recurrence output."""
+    previous = getattr(_gated_norm_scope, "output", None)
+    _gated_norm_scope.output = output
+    try:
+        yield
+    finally:
+        _gated_norm_scope.output = previous
 
 
 def load_library(path: Path) -> ctypes.CDLL:
@@ -65,7 +81,14 @@ def small_batch_limit(library: ctypes.CDLL) -> int:
 
 
 class RVVLinear:
-    def __init__(self, library: ctypes.CDLL, weight: torch.Tensor, *, packed: bool):
+    def __init__(
+        self,
+        library: ctypes.CDLL,
+        weight: torch.Tensor,
+        *,
+        packed: bool,
+        pacc: "PACCLinearBackend | None" = None,
+    ):
         supported_dtypes = (
             (torch.bfloat16,) if packed else (torch.bfloat16, torch.float32)
         )
@@ -74,6 +97,8 @@ class RVVLinear:
         self.n, self.k = weight.shape
         self.packed = packed
         weight = weight.contiguous()
+        self.pacc = pacc
+        self.pacc_weight = pacc.prepare(weight) if pacc is not None and packed else None
         if packed:
             tile = library.rvv_bf16_tile()
             self.weight = torch.empty(
@@ -115,6 +140,13 @@ class RVVLinear:
             out = buffer[:m]
         else:
             out = torch.empty(shape, dtype=x.dtype, device=x.device)
+        if (
+            self.pacc is not None
+            and self.pacc_weight is not None
+            and self.pacc.supports_rows(m, self.n, self.k)
+            and self.pacc.run(x, self.pacc_weight, out, m, self.k, self.n)
+        ):
+            return out
         ptrs = (x.data_ptr(), self.weight.data_ptr(), out.data_ptr())
         if self.packed:
             self.op(*ptrs, m, self.k, self.n)
@@ -131,6 +163,7 @@ def model_dispatch(
     *,
     bf16_gemv: bool = False,
     lm_head_codec: bool = False,
+    pacc: "PACCLinearBackend | None" = None,
 ):
     from vllm.model_executor.layers import utils
 
@@ -159,17 +192,26 @@ def model_dispatch(
             return
 
         packed = weight.dtype == torch.bfloat16
-        rvv = RVVLinear(library, weight, packed=packed)
         decode = (
             RVVLinear(library, weight, packed=False) if packed and bf16_gemv else None
         )
-        compressed_head = (
-            prepare_head(decode, rvv)
-            if prepare_head is not None
+
+        def make_packed():
+            return RVVLinear(library, weight, packed=packed, pacc=pacc)
+
+        compressed_head = None
+        if (
+            prepare_head is not None
             and decode is not None
             and isinstance(layer, ParallelLMHead)
-            else None
-        )
+        ):
+            compressed_head, rvv = prepare_head(
+                decode,
+                make_packed,
+                direct=pacc is None or not pacc.supports_weight(decode.n, decode.k),
+            )
+        else:
+            rvv = make_packed()
         baseline = None
         # Keep the original embedding layout when remove_weight is false.
         # Packed BF16 GEMM also handles multi-row LM-head calls.
@@ -189,7 +231,11 @@ def model_dispatch(
                 result = compressed_head(x)
                 if result is not None:
                     return result
-            op = decode if decode is not None and x.numel() == rvv.k else rvv
+            op = (
+                decode
+                if decode is not None and (rvv is None or x.numel() == decode.k)
+                else rvv
+            )
             key = "rvv_gemm" if packed else "rvv_gemv"
             if decode is not None and op is decode:
                 key = "rvv_bf16_gemv"
@@ -365,7 +411,6 @@ def gated_norm_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
         ):
             return baseline(layer, x, z)
         x = x.contiguous()
-        out = torch.empty_like(x)
         weight = layer.weight.contiguous()
         width = x.shape[-1]
         with _norm_scope(calls, "rvv_gated_rms_norm"):
@@ -379,6 +424,12 @@ def gated_norm_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
                 and z.stride(0) >= 32 * 128
                 and z.stride()[1:] == (128, 1)
             ):
+                if x is getattr(_gated_norm_scope, "output", None):
+                    out = x
+                    count = "rvv_gdn_norm_inplace"
+                    calls[count] = calls.get(count, 0) + 1
+                else:
+                    out = torch.empty_like(x)
                 silu_op(
                     x.data_ptr(),
                     z.data_ptr(),
@@ -395,6 +446,7 @@ def gated_norm_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
                 count = "rvv_gdn_silu_lookup"
                 calls[count] = calls.get(count, 0) + 1
                 return out
+            out = torch.empty_like(x)
             activate = (
                 torch.sigmoid
                 if layer.activation == "sigmoid"

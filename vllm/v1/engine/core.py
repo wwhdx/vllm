@@ -15,7 +15,7 @@ from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
-from typing import Any, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args
 
 import msgspec
 import pydantic
@@ -118,6 +118,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import compute_iteration_details
 from vllm.version import __version__ as VLLM_VERSION
 
+if TYPE_CHECKING:
+    from vllm.v1.engine.rvv_prefill import LayeredPrefillExecutor
+
 logger = init_logger(__name__)
 
 
@@ -134,6 +137,7 @@ class EngineCore:
     _checkpoint_state = CheckpointState.RUNNING
     _checkpoint_error: str | None = None
     _kv_cache_reclaimable = False
+    _layered_prefill: "LayeredPrefillExecutor | None" = None
 
     def __init__(
         self,
@@ -257,6 +261,14 @@ class EngineCore:
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
 
         self.aborts_queue = queue.Queue[list[str]]()
+        if (
+            self.batch_queue is None
+            and not self.async_scheduling
+            and hasattr(self.scheduler, "supports_layered_prefill")
+        ):
+            from vllm.v1.engine.rvv_prefill import create_layered_prefill
+
+            self._layered_prefill = create_layered_prefill(self)
 
         self._idle_state_callbacks: list[Callable] = []
 
@@ -612,7 +624,14 @@ class EngineCore:
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
-        self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+        if self._layered_prefill is not None:
+            request_ids = self._layered_prefill.defer_aborts(self, request_ids)
+        if request_ids:
+            self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+
+    def _discard_layered_prefill(self) -> None:
+        if self._layered_prefill is not None:
+            self._layered_prefill.discard(self)
 
     @contextmanager
     def log_error_detail(self, scheduler_output: SchedulerOutput):
@@ -720,7 +739,23 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        prefill = self._layered_prefill
+        if (
+            prefill is not None
+            and prefill.output is not None
+            and self.scheduler.pause_state != PauseState.PAUSED_ALL
+        ):
+            return prefill.step(self)
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        if prefill is not None and prefill.scheduler.can_yield_prefill(
+            scheduler_output
+        ):
+            return prefill.step(self, scheduler_output)
+        return self._execute_scheduled_step(scheduler_output)
+
+    def _execute_scheduled_step(
+        self, scheduler_output: SchedulerOutput
+    ) -> tuple[dict[int, EngineCoreOutputs], bool]:
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
@@ -730,7 +765,16 @@ class EngineCore:
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+        return self._commit_scheduled_step(
+            scheduler_output, model_output, iteration_details
+        )
 
+    def _commit_scheduled_step(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_output: ModelRunnerOutput,
+        iteration_details: SchedulerIterationDetails | None,
+    ) -> tuple[dict[int, EngineCoreOutputs], bool]:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
@@ -932,6 +976,13 @@ class EngineCore:
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
+        if (
+            reset_running_requests
+            and self._layered_prefill is not None
+            and self._layered_prefill.output is not None
+        ):
+            # A forced reset would preempt a batch that still owns KV slots.
+            return False
         return self.scheduler.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
@@ -1043,6 +1094,7 @@ class EngineCore:
             raise ValueError("'wait' mode can't be used in inproc-engine mode")
 
         if mode == "abort":
+            self._discard_layered_prefill()
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
@@ -1899,6 +1951,7 @@ class EngineCoreProc(EngineCore):
                         "[shutdown] EngineCore: aborting in-flight requests count=%d",
                         num_requests,
                     )
+                self._discard_layered_prefill()
                 aborted_reqs = self.scheduler.finish_requests(
                     None, RequestStatus.FINISHED_ABORTED
                 )
@@ -2437,6 +2490,7 @@ class EngineCoreProc(EngineCore):
                 future.set_result(None)
 
         if mode == "abort":
+            self._discard_layered_prefill()
             aborted_reqs = self.scheduler.finish_requests(
                 None, RequestStatus.FINISHED_ABORTED
             )

@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -60,6 +60,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
     get_mamba_prefill_checkpoint_position,
+    get_mamba_prefill_junction_column,
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
@@ -452,10 +453,13 @@ class Scheduler(SchedulerInterface):
             ),
             None,
         )
-        self.mamba_has_prefill_checkpoint_blocks = self.has_mamba_layers and all(
-            not isinstance(group.kv_cache_spec, MambaSpec)
-            or group.kv_cache_spec.num_prefill_checkpoint_blocks > 0
-            for group in kv_cache_config.kv_cache_groups
+        self.mamba_prefill_checkpoint_blocks = min(
+            (
+                group.kv_cache_spec.num_prefill_checkpoint_blocks
+                for group in kv_cache_config.kv_cache_groups
+                if isinstance(group.kv_cache_spec, MambaSpec)
+            ),
+            default=0,
         )
         # Fine-grained hits reuse the prompt's hash-aligned Mamba checkpoint.
         # Split there only if the backend cannot save it within the final chunk.
@@ -608,7 +612,7 @@ class Scheduler(SchedulerInterface):
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
         use_internal_checkpoint = (
-            self.mamba_has_prefill_checkpoint_blocks
+            self.mamba_prefill_checkpoint_blocks > 0
             and end >= prefill_end
             and is_mamba_prefill_checkpoint_valid(
                 query_start=start,
@@ -658,6 +662,19 @@ class Scheduler(SchedulerInterface):
             and junction <= request.num_prompt_tokens
             else block_floored
         )
+        if (
+            use_internal_checkpoint
+            and self.mamba_prefill_checkpoint_blocks > 1
+            and end == request.num_prompt_tokens == request.num_tokens
+            and num_external_computed_tokens == 0
+            and not request.has_encoder_inputs
+            and (
+                junction == checkpoint_position
+                or get_mamba_prefill_junction_column(start, end, junction, block_size)
+                >= 0
+            )
+        ):
+            junction_stop = 0
         stops = (
             # Same invariant: a chunk starting mid-block stops at the boundary
             # rather than running past it.
@@ -713,7 +730,14 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
-    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+    def schedule(
+        self,
+        throttle_prefills: bool = False,
+        *,
+        phase: Literal["prefill", "decode"] | None = None,
+        defer_prefill_cache: bool = False,
+    ) -> SchedulerOutput:
+        assert not defer_prefill_cache or phase == "prefill"
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -794,7 +818,8 @@ class Scheduler(SchedulerInterface):
         # prefill at roughly one budget per interval and growing the waiting
         # queue without bound.
         if (
-            not defer_prefills
+            phase is None
+            and not defer_prefills
             and self.local_prefill_interval > 1
             and not self.prefill_capacity_bound
             # This call becomes executed step num_executed_steps + 1 if it
@@ -835,7 +860,15 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if defer_prefills and request.is_prefill_chunk:
+            if phase == "prefill" and not request.is_prefill_chunk:
+                req_index += 1
+                continue
+
+            if phase == "decode" and request.num_in_flight_tokens:
+                req_index += 1
+                continue
+
+            if (phase == "decode" or defer_prefills) and request.is_prefill_chunk:
                 # DP prefill balancing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
                 req_index += 1
@@ -931,10 +964,16 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
+                        delay_cache_blocks=defer_prefill_cache,
                     )
 
                     if new_blocks is not None:
                         # The request can be scheduled.
+                        break
+
+                    # A phase-restricted step skips part of the running queue.
+                    # Let an unrestricted step handle allocation pressure.
+                    if phase is not None:
                         break
 
                     if (
@@ -1063,7 +1102,11 @@ class Scheduler(SchedulerInterface):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        if (
+            phase != "decode"
+            and not preempted_reqs
+            and self._pause_state != PauseState.PAUSED_ALL
+        ):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -1501,7 +1544,7 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
+                    delay_cache_blocks=load_kv_async or defer_prefill_cache,
                     skip_zeroing_group_ids=(
                         self.connector.get_loaded_kv_cache_group_ids(request)
                         if load_kv_async and self.connector is not None
@@ -1801,6 +1844,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            defer_prefill_cache=defer_prefill_cache,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -2444,6 +2488,7 @@ class Scheduler(SchedulerInterface):
             prefill_stats = None
             watermarking = None
             status_before_stop = request.status
+            publish_prefix = scheduler_output.defer_prefill_cache
 
             # Check for stop and update request status.
             if new_token_ids:
@@ -2451,24 +2496,15 @@ class Scheduler(SchedulerInterface):
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
                 )
-                if (
-                    not output_is_stale
-                    and status_before_stop == RequestStatus.RUNNING
-                    and (
-                        has_output_placeholders
-                        or self.num_spec_tokens > 0
-                        or (
-                            self.has_mamba_layers
-                            and not self.scheduler_config.async_scheduling
-                            and self.cache_config.enable_prefix_caching
-                        )
+                publish_prefix |= status_before_stop == RequestStatus.RUNNING and (
+                    has_output_placeholders
+                    or self.num_spec_tokens > 0
+                    or (
+                        self.has_mamba_layers
+                        and not self.scheduler_config.async_scheduling
+                        and self.cache_config.enable_prefix_caching
                     )
-                ):
-                    # Publish finalized states before retirement or completion.
-                    self.kv_cache_manager.cache_blocks(
-                        request,
-                        request.num_computed_tokens - request.num_in_flight_tokens,
-                    )
+                )
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
                 request.status = RequestStatus.FINISHED_STOPPED
@@ -2484,6 +2520,12 @@ class Scheduler(SchedulerInterface):
                 # a consumed prompt also means every item in it was encoded.
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
+
+            if publish_prefix and not output_is_stale:
+                # Publish finalized states before retirement or completion.
+                self.kv_cache_manager.cache_blocks(
+                    request, request.num_computed_tokens - request.num_in_flight_tokens
+                )
 
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
@@ -3551,6 +3593,12 @@ class Scheduler(SchedulerInterface):
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            mamba_junction=(
+                request.shared_prefix_boundary
+                if request.num_tokens == request.num_prompt_tokens
+                and not request.has_encoder_inputs
+                else 0
+            ),
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:

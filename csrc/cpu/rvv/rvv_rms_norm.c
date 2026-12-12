@@ -132,6 +132,14 @@ void rvv_rms_norm_gated_bf16(const __bf16* x, const float* gate,
                  epsilon, false, NULL);
 }
 
+void rvv_gdn_rms_norm_silu_head_bf16(
+    const __bf16* x, const __bf16* z, const void* weight, const float* silu,
+    __bf16* out, long width, float epsilon, long fp32_weight, size_t lanes) {
+  rms_norm_row_bf16(x, NULL, fp32_weight ? NULL : weight,
+                    fp32_weight ? weight : NULL, NULL, out, NULL, width,
+                    epsilon, false, z, silu, lanes);
+}
+
 void rvv_gdn_rms_norm_silu_bf16(
     const __bf16* x, const __bf16* z, const void* weight, const float* silu,
     __bf16* out, long tokens, long heads, long width, long z_stride,

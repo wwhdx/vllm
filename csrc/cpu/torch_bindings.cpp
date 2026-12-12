@@ -295,6 +295,8 @@ void activation_lut_bf16(torch::Tensor& out, torch::Tensor& input,
                          const std::string& activation);
 
 bool cpu_attn_has_isa(const std::string& isa);
+bool cpu_attn_supports_pacc_prefill(const torch::Tensor& scheduler_metadata);
+bool cpu_attn_supports_tiled_kv();
 bool cpu_has_amx_fp8();
 
 torch::Tensor get_scheduler_metadata(
@@ -314,7 +316,8 @@ void cpu_attn_reshape_and_cache(const torch::Tensor& key,
                                 const torch::Tensor& slot_mapping,
                                 const std::string& isa, const double k_scale,
                                 const double v_scale,
-                                const std::string& kv_cache_dtype);
+                                const std::string& kv_cache_dtype,
+                                const bool tiled_kv);
 
 void cpu_attention_with_kv_cache(
     const torch::Tensor& query, const torch::Tensor& key_cache,
@@ -326,7 +329,13 @@ void cpu_attention_with_kv_cache(
     const double softcap, const torch::Tensor& scheduler_metadata,
     const std::optional<torch::Tensor>& s_aux,
     const std::optional<torch::Tensor>& dynamic_causal, const double k_scale,
-    const double v_scale, const std::string& kv_cache_dtype);
+    const double v_scale, const std::string& kv_cache_dtype, const bool tiled_kv);
+
+bool cpu_attn_rvv_decode_qkvg(
+    const torch::Tensor& qkvg, torch::Tensor& kv_cache, torch::Tensor& output,
+    const torch::Tensor& slot_mapping, const torch::Tensor& query_start_loc,
+    const torch::Tensor& seq_lens, const torch::Tensor& block_table,
+    const torch::Tensor& scheduler_metadata, double scale, bool tiled_kv);
 
 // Note: just for avoiding importing errors
 void placeholder_op() { TORCH_CHECK(false, "Unimplemented"); }
@@ -957,6 +966,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   // CPU attention kernels
   ops.def("cpu_attn_has_isa(str isa) -> bool", &cpu_attn_has_isa);
+  ops.def("cpu_attn_supports_pacc_prefill(Tensor scheduler_metadata) -> bool",
+          &cpu_attn_supports_pacc_prefill);
+  ops.def("cpu_attn_supports_tiled_kv() -> bool", &cpu_attn_supports_tiled_kv);
   ops.def(
       "get_scheduler_metadata(int num_req, int num_heads_q, int num_heads_kv, "
       "int head_dim, Tensor seq_lens, ScalarType dtype, Tensor "
@@ -967,7 +979,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def(
       "cpu_attn_reshape_and_cache(Tensor key, Tensor value, Tensor(a2!) "
       "key_cache, Tensor(a3!) value_cache, Tensor slot_mapping, str isa, "
-      "float k_scale=1.0, float v_scale=1.0, str kv_cache_dtype=\"auto\") -> "
+      "float k_scale=1.0, float v_scale=1.0, str kv_cache_dtype=\"auto\", "
+      "bool tiled_kv=False) -> "
       "()",
       &cpu_attn_reshape_and_cache);
   ops.def(
@@ -977,9 +990,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "sliding_window_size, Tensor block_table, "
       "float softcap, Tensor scheduler_metadata, Tensor? s_aux, Tensor? "
       "dynamic_causal, "
-      "float k_scale=1.0, float v_scale=1.0, str kv_cache_dtype=\"auto\") -> "
+      "float k_scale=1.0, float v_scale=1.0, str kv_cache_dtype=\"auto\", "
+      "bool tiled_kv=False) -> "
       "()",
       &cpu_attention_with_kv_cache);
+  ops.def("cpu_attn_rvv_decode_qkvg(Tensor qkvg, Tensor(a!) kv_cache, "
+          "Tensor(b!) output, Tensor slot_mapping, Tensor query_start_loc, "
+          "Tensor seq_lens, Tensor block_table, Tensor scheduler_metadata, "
+          "float scale, bool tiled_kv=False) -> bool",
+          &cpu_attn_rvv_decode_qkvg);
 
   // placeholders
   ops.def(

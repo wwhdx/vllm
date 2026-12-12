@@ -2733,7 +2733,7 @@ def test_hybrid_cache_mamba_align_shared_prefix_detection():
         hash_block_size=block_size,
         mamba_partial_cache_hit=False,
         mamba_shared_prefix_checkpoint=False,
-        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_blocks=0,
     )
     req_2.shared_prefix_boundary = shared_prefix_boundary
     num_new_tokens_adjusted = Scheduler._mamba_block_aligned_split(
@@ -6347,6 +6347,89 @@ def test_mamba_align_siblings_hit_committed_boundary_in_one_step():
             sibling, len(sibling.all_token_ids) - num_computed, num_computed, blocks
         )
         assert new_blocks is not None, f"sibling {i} was deferred"
+
+
+def test_mamba_sparse_retention_keeps_aligned_prompt_for_extension():
+    block_size = 16
+    config = _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"])
+    mamba = config.kv_cache_groups[1]
+    mamba.kv_cache_spec = replace(
+        mamba.kv_cache_spec,
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=block_size,
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    tokens = list(range(2 * block_size))
+    producer = make_request("producer", tokens, block_size, sha256)
+    assert manager.allocate_slots(producer, len(tokens)) is not None
+    manager.new_step_starts()
+    manager.free(producer)
+
+    replay = make_request("replay", tokens, block_size, sha256)
+    extension = make_request("extension", [*tokens, 100], block_size, sha256)
+    _, replay_hit, _ = manager.get_computed_blocks(replay)
+    _, extension_hit, junction = manager.get_computed_blocks(extension)
+    assert replay_hit == len(tokens) - block_size
+    assert extension_hit == len(tokens), (extension_hit, junction)
+    assert junction == 0
+
+
+def test_mamba_final_prefill_retains_both_junction_and_tail():
+    block_size = 16
+    config = _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"])
+    mamba = config.kv_cache_groups[1]
+    mamba.kv_cache_spec = replace(
+        mamba.kv_cache_spec,
+        num_prefill_checkpoint_blocks=2,
+        prefill_checkpoint_alignment=block_size,
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    tokens = list(range(75))
+    seed = make_request("seed", tokens[:17], block_size, sha256)
+    assert manager.allocate_slots(seed, 17) is not None
+    manager.free(seed)
+    manager.new_step_starts()
+
+    branch = make_request(
+        "branch", [*tokens[:32], *range(100, 117)], block_size, sha256
+    )
+    blocks, hit, _ = manager.get_computed_blocks(branch)
+    assert hit == 16
+    assert manager.allocate_slots(branch, 49 - hit, hit, blocks) is not None
+    manager.free(branch)
+    manager.new_step_starts()
+
+    producer = make_request("producer", tokens, block_size, sha256)
+    blocks, hit, junction = manager.get_computed_blocks(producer)
+    assert (hit, junction) == (16, 32)
+    producer.shared_prefix_boundary = junction
+    assert manager.allocate_slots(producer, len(tokens) - hit, hit, blocks) is not None
+
+    sibling = make_request(
+        "sibling", [*tokens[:32], *range(200, 217)], block_size, sha256
+    )
+    blocks, hit, _ = manager.get_computed_blocks(sibling)
+    assert hit == 32
+    assert manager.allocate_slots(sibling, 49 - hit, hit, blocks) is None
+    manager.free(producer)
+    manager.new_step_starts()
+    blocks, hit, _ = manager.get_computed_blocks(sibling)
+    assert hit == 32
+    assert manager.allocate_slots(sibling, 49 - hit, hit, blocks) is not None
+    extension = make_request("extension", [*tokens, 250], block_size, sha256)
+    assert manager.get_computed_blocks(extension)[1] == 64
 
 
 def test_mamba_shared_prefix_reuse_under_zero_retention():

@@ -84,6 +84,7 @@ class MambaPrefillCheckpointMetadata:
     # with the same spec can re-derive its own ``state_indices``.
     request_rows: torch.Tensor | None = None
     block_cols: torch.Tensor | None = None
+    earlier: "MambaPrefillCheckpointMetadata | None" = None
 
     def regather_state_indices(
         self, block_table: torch.Tensor
@@ -94,6 +95,25 @@ class MambaPrefillCheckpointMetadata:
             state_indices=_gather_checkpoint_state_indices(
                 block_table, self.request_rows, self.block_cols
             ),
+            earlier=(
+                self.earlier.regather_state_indices(block_table)
+                if self.earlier is not None
+                else None
+            ),
+        )
+
+    def slice_rows(self, rows: slice) -> "MambaPrefillCheckpointMetadata":
+        assert self.offsets is not None and self.query_lens is not None
+        assert self.request_rows is not None and self.block_cols is not None
+        return replace(
+            self,
+            checkpoint_offsets=self.checkpoint_offsets[rows],
+            state_indices=self.state_indices[rows],
+            offsets=self.offsets[rows],
+            query_lens=self.query_lens[rows],
+            request_rows=self.request_rows[rows],
+            block_cols=self.block_cols[rows],
+            earlier=self.earlier.slice_rows(rows) if self.earlier is not None else None,
         )
 
 
@@ -142,27 +162,51 @@ class MambaPrefillCheckpointBuilder:
         )
         if not any(checkpoint_offsets):
             return None
-        checkpoint_offsets_tensor = async_tensor_h2d(
-            checkpoint_offsets,
-            dtype=torch.int32,
-            device=m.query_start_loc.device,
-        )
         request_rows_tensor = async_tensor_h2d(
             request_rows, dtype=torch.int64, device=m.query_start_loc.device
         )
-        checkpoint_cols_tensor = async_tensor_h2d(
-            checkpoint_cols, dtype=torch.int64, device=m.query_start_loc.device
-        )
-        return MambaPrefillCheckpointMetadata(
-            checkpoint_offsets_tensor,
-            _gather_checkpoint_state_indices(
-                m.block_table_tensor, request_rows_tensor, checkpoint_cols_tensor
-            ),
-            offsets=checkpoint_offsets,
-            query_lens=query_lens,
-            request_rows=request_rows_tensor,
-            block_cols=checkpoint_cols_tensor,
-        )
+
+        def metadata(offsets, cols):
+            device = m.query_start_loc.device
+            block_cols = async_tensor_h2d(cols, dtype=torch.int64, device=device)
+            return MambaPrefillCheckpointMetadata(
+                async_tensor_h2d(offsets, dtype=torch.int32, device=device),
+                _gather_checkpoint_state_indices(
+                    m.block_table_tensor, request_rows_tensor, block_cols
+                ),
+                offsets=offsets,
+                query_lens=query_lens,
+                request_rows=request_rows_tensor,
+                block_cols=block_cols,
+            )
+
+        checkpoint = metadata(checkpoint_offsets, checkpoint_cols)
+        if self.kv_cache_spec.num_prefill_checkpoint_blocks > 1:
+            assert m.block_table_tensor.device.type == "cpu"
+            assert self.vllm_config.speculative_config is None
+            blocks = m.block_table_tensor.tolist()
+            earlier_offsets, earlier_cols = [], []
+            for row, query_len, tail_col in zip(
+                request_rows, query_lens, checkpoint_cols
+            ):
+                query_start = seq_lens[row] - query_len
+                first_col = cdiv(query_start, block_size)
+                # Align mode only allocates an intervening block for a junction
+                # export. The restored state precedes it and the running state
+                # follows the tail checkpoint.
+                cols = [
+                    col
+                    for col in range(first_col, tail_col)
+                    if blocks[row][col] != NULL_BLOCK_ID
+                ]
+                assert len(cols) <= 1
+                earlier_cols.append(cols[0] if cols else -1)
+                earlier_offsets.append(
+                    (cols[0] + 1) * block_size - query_start if cols else 0
+                )
+            if any(earlier_offsets):
+                checkpoint.earlier = metadata(earlier_offsets, earlier_cols)
+        return checkpoint
 
 
 @dataclass(frozen=True)

@@ -96,7 +96,7 @@ void rvv_lm_head_gemv_codec(const __bf16* x, const rvv_codec_matrix* weight,
 
 void rvv_lm_head_gemm_codec(const __bf16* x, const rvv_codec_matrix* weight,
                            __bf16* out, long m, long k, long n) {
-  // Unpack each tile once for the four logits rows.
+  // Unpack each weight tile once across the logits rows.
 #pragma omp parallel
   {
     _Alignas(64) __bf16 tile[2048 * 16];

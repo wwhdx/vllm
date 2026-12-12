@@ -4,9 +4,12 @@
 """Run a cache-resident GDN recurrence for compatible BF16 prefills."""
 
 import ctypes
+import os
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import cache, wraps
+from itertools import accumulate
 from math import prod
 from threading import local
 from unittest.mock import patch
@@ -14,9 +17,38 @@ from unittest.mock import patch
 import torch
 
 from .rvv_linear_backend import (
+    normalize_gdn_output_inplace,
     reuse_prefill_projection_output,
     small_batch_limit,
 )
+
+
+def bind_gdn_state_batch_copy(library: ctypes.CDLL, calls: dict[str, int]):
+    native = getattr(library, "rvv_gdn_copy_state_batch", None)
+    if native is None:
+        return None
+
+    class StateCopy(ctypes.Structure):
+        _fields_ = [
+            ("dest", ctypes.c_void_p),
+            ("src", ctypes.c_void_p),
+            ("bytes", ctypes.c_size_t),
+        ]
+
+    native.argtypes = [ctypes.POINTER(StateCopy), ctypes.c_long]
+    native.restype = ctypes.c_int
+
+    def copy_batch(copies):
+        spans = (StateCopy * len(copies))(*copies)
+        if not native(spans, len(spans)):
+            return False
+        key = "rvv_gdn_state_batch_copy"
+        calls[key] = calls.get(key, 0) + 1
+        key = "rvv_gdn_state_batch_copy_bytes"
+        calls[key] = calls.get(key, 0) + sum(size for _, _, size in copies)
+        return True
+
+    return copy_batch
 
 
 @contextmanager
@@ -132,6 +164,13 @@ def gdn_prefill_checkpoint_dispatch(config):
 
     if config.cache_config.mamba_cache_mode != "align":
         raise ValueError("RVV GDN prefill checkpoints require align-mode caching")
+    supports_junction = (
+        os.environ.get("RVV_GDN_JUNCTION_CHECKPOINT") == "1"
+        and not config.scheduler_config.async_scheduling
+        and config.speculative_config is None
+        and config.kv_transfer_config is None
+        and config.ec_transfer_config is None
+    )
     init = QwenGatedDeltaNetAttention.__init__
 
     @wraps(init)
@@ -146,6 +185,8 @@ def gdn_prefill_checkpoint_dispatch(config):
         ):
             raise ValueError("Unsupported model shape for RVV GDN prefill checkpoints")
         layer._checkpoint_alignment = 1
+        if supports_junction:
+            layer._prefill_checkpoint_blocks = 2
 
     return patch.object(QwenGatedDeltaNetAttention, "__init__", enable)
 
@@ -162,7 +203,12 @@ def _save_prefill_conv_checkpoints(layer, metadata, raw_qkv):
     assert metadata.non_spec_state_indices_tensor is not None
     offsets = metadata.non_spec_query_start_loc.tolist()
     active_slots = set(metadata.non_spec_state_indices_tensor[:end].tolist())
-    destinations = checkpoint.state_indices.tolist()
+    snapshots = [(checkpoint.offsets, checkpoint.state_indices.tolist())]
+    if checkpoint.earlier is not None:
+        assert checkpoint.earlier.offsets is not None
+        snapshots.insert(
+            0, (checkpoint.earlier.offsets, checkpoint.earlier.state_indices.tolist())
+        )
     conv_state, recurrent_state = layer.kv_cache[:2]
     dim_first = is_conv_state_dim_first()
     state_len = conv_state.shape[-1 if dim_first else -2]
@@ -170,19 +216,19 @@ def _save_prefill_conv_checkpoints(layer, metadata, raw_qkv):
     written = set()
     plan = []
     for row in range(first, end):
-        position = checkpoint.offsets[row]
-        slot = destinations[row]
-        if position == 0 or slot == NULL_BLOCK_ID:
-            continue
-        if (
-            not state_len <= position < offsets[row + 1] - offsets[row]
-            or not 0 <= slot < min(conv_state.size(0), recurrent_state.size(0))
-            or slot in active_slots
-            or slot in written
-        ):
-            raise RuntimeError("Invalid CPU GDN prefill checkpoint")
-        written.add(slot)
-        plan.append((row - first, position, slot))
+        for positions, destinations in snapshots:
+            position, slot = positions[row], destinations[row]
+            if position == 0 or slot == NULL_BLOCK_ID:
+                continue
+            if (
+                not state_len <= position < offsets[row + 1] - offsets[row]
+                or not 0 <= slot < min(conv_state.size(0), recurrent_state.size(0))
+                or slot in active_slots
+                or slot in written
+            ):
+                raise RuntimeError("Invalid CPU GDN prefill checkpoint")
+            written.add(slot)
+            plan.append((row - first, position, slot))
 
     # Save the raw convolution window. The recurrence saves FP32 state
     # at the same token boundary before processing the suffix.
@@ -196,10 +242,11 @@ def _save_prefill_conv_checkpoints(layer, metadata, raw_qkv):
 def _run_checkpoint_recurrence(op, args, state, offsets, slots, dimensions, plan):
     # The native kernel accepts cumulative offsets into the full inputs.
     # A call processes adjacent sequences up to the next checkpoint.
-    offsets = offsets.clone()
+    query_offsets = offsets
+    offsets = query_offsets.clone()
     start = 0
     for sequence, position, destination in plan:
-        stop = int(offsets[sequence]) + position
+        stop = int(query_offsets[sequence]) + position
         segment = offsets[start : sequence + 2].clone()
         segment[-1] = stop
         op(
@@ -221,6 +268,27 @@ def _run_checkpoint_recurrence(op, args, state, offsets, slots, dimensions, plan
     )
 
 
+def _run_native_checkpoints(op, args, offsets, slots, dimensions, plan):
+    sequences = slots.numel()
+    starts = offsets.tolist()
+    counts = [0] * (sequences + 1)
+    records = []
+    for sequence, position, slot in plan:
+        counts[sequence + 1] += 1
+        records.extend((starts[sequence] + position, slot))
+    ranges = (ctypes.c_int32 * len(counts))(*accumulate(counts))
+    checkpoints = (ctypes.c_int32 * len(records))(*records)
+    return op(
+        *args,
+        offsets.data_ptr(),
+        slots.data_ptr(),
+        ctypes.addressof(ranges),
+        ctypes.addressof(checkpoints),
+        sequences,
+        *dimensions,
+    )
+
+
 @contextmanager
 def gdn_recurrent_dispatch(
     library: ctypes.CDLL,
@@ -228,15 +296,82 @@ def gdn_recurrent_dispatch(
     *,
     prefill_checkpoints: bool = False,
     prefill_workspace_tokens: int | None = None,
+    pacc=None,
 ):
     import vllm._cpu_ops as ops
     from vllm.model_executor.layers.mamba.ops.cpu import gdn_attention
 
     baseline = ops.chunk_gated_delta_rule_cpu
     core = gdn_attention._cpu_gdn_attention_nonspec
-    op = library.rvv_gdn_recurrent_bf16
+    strided_op = getattr(library, "rvv_gdn_recurrent_strided_bf16", None)
+    packed_tail = strided_tail = None
+    if pacc is not None:
+        if pacc.gdn_recurrent is not None:
+            packed_tail = getattr(library, "rvv_gdn_recurrent_tail_bf16", None)
+        if pacc.gdn_recurrent_strided is not None:
+            strided_tail = getattr(library, "rvv_gdn_recurrent_tail_strided_bf16", None)
+    # Keep the PACC route when only the packed entry points are available.
+    use_strided = strided_op is not None and (
+        packed_tail is None or strided_tail is not None
+    )
+    op = strided_op if use_strided else library.rvv_gdn_recurrent_bf16
     op.restype = None
-    op.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_long] * 5
+    op.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_long] * (6 if use_strided else 5)
+    run_recurrent: Callable[..., None] = op
+    run_checkpoints = None
+    if prefill_checkpoints and use_strided:
+        run_checkpoints = getattr(
+            library, "rvv_gdn_recurrent_checkpoints_strided_bf16", None
+        )
+        if run_checkpoints is not None:
+            run_checkpoints.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_long] * 6
+            run_checkpoints.restype = ctypes.c_int
+    host_tail = strided_tail if use_strided else packed_tail
+    if host_tail is not None:
+        blocked = getattr(library, "rvv_gdn_state_uses_blocks", None)
+        if blocked is not None:
+            host_tail_pointer = ctypes.cast(host_tail, ctypes.c_void_p)
+            blocked.argtypes = [ctypes.c_long] * 2
+            blocked.restype = ctypes.c_bool
+
+            def hybrid_recurrent(*args):
+                heads, value_heads, width = args[10:13]
+                if (
+                    (heads, value_heads, width) == (16, 32, 128)
+                    and blocked(width, 16)
+                    and pacc.run_gdn_recurrent(
+                        host_tail_pointer, *args[:10], *args[13:], strided=use_strided
+                    )
+                ):
+                    return
+                op(*args)
+
+            run_recurrent = hybrid_recurrent
+            # Keep the segmented hybrid path when only one library has the new ABI.
+            run_checkpoints = None
+            checkpoint_tail = getattr(
+                library, "rvv_gdn_recurrent_checkpoints_tail_strided_bf16", None
+            )
+            if (
+                prefill_checkpoints
+                and use_strided
+                and checkpoint_tail is not None
+                and getattr(pacc, "gdn_recurrent_checkpoints", None) is not None
+            ):
+                checkpoint_host = ctypes.cast(checkpoint_tail, ctypes.c_void_p)
+
+                def hybrid_checkpoints(*args):
+                    heads, value_heads, width = args[12:15]
+                    return (
+                        (heads, value_heads, width) == (16, 32, 128)
+                        and blocked(width, 16)
+                        and pacc.run_gdn_recurrent(
+                            checkpoint_host, *args[:12], *args[15:], checkpoints=True
+                        )
+                    )
+
+                run_checkpoints = hybrid_checkpoints
+
     apply_norm = getattr(library, "rvv_gdn_apply_norm", None)
     if apply_norm is not None:
         apply_norm.argtypes = (
@@ -252,10 +387,25 @@ def gdn_recurrent_dispatch(
             [ctypes.c_void_p] * 3 + [ctypes.c_long] * 3 + [ctypes.c_float]
         )
         normalize_bf16.restype = None
+    prepare_prefill = getattr(library, "rvv_gdn_prepare_prefill_bf16", None)
+    if prepare_prefill is not None and library.rvv_bf16_tile() != 16:
+        prepare_prefill = None
+    if prepare_prefill is not None:
+        prepare_prefill.argtypes = (
+            [ctypes.c_void_p] * 6 + [ctypes.c_long] * 6 + [ctypes.c_float] * 2
+        )
+        prepare_prefill.restype = None
     scratch = local()
     workspace_tokens = prefill_workspace_tokens or (
         2432 if prefill_checkpoints else 2304
     )
+    min_workspace_tokens = 2048
+
+    def use_workspace(tokens):
+        return 0 < tokens <= workspace_tokens and (
+            prepare_prefill is not None
+            or (apply_norm is not None and tokens >= min_workspace_tokens)
+        )
 
     def allocate(name, shape, dtype):
         size = prod(shape)
@@ -266,10 +416,7 @@ def gdn_recurrent_dispatch(
         return buffer[:size].view(shape)
 
     def scoped_core(layer, attn_metadata_i, mixed_qkv, b, a, core_attn_out):
-        reuse = (
-            apply_norm is not None
-            and 2048 < attn_metadata_i.num_prefill_tokens <= workspace_tokens
-        )
+        reuse = use_workspace(attn_metadata_i.num_prefill_tokens)
         checkpoints = None
         if prefill_checkpoints and attn_metadata_i.checkpoint is not None:
             checkpoints = _save_prefill_conv_checkpoints(
@@ -278,18 +425,33 @@ def gdn_recurrent_dispatch(
         previous_checkpoints = (
             getattr(scratch, "checkpoints", None) if prefill_checkpoints else None
         )
-        if not reuse and not checkpoints and not previous_checkpoints:
-            return core(layer, attn_metadata_i, mixed_qkv, b, a, core_attn_out)
-        # The CPU core copies the recurrence result before returning.
-        # A nested call or a second invocation gets independent storage.
         previous = getattr(scratch, "available", None)
+        previous_output = getattr(scratch, "output", None)
+        direct_output = previous is None and attn_metadata_i.num_prefill_tokens >= 512
+        if not (
+            reuse
+            or checkpoints
+            or previous_checkpoints
+            or direct_output
+            or previous_output is not None
+        ):
+            return core(layer, attn_metadata_i, mixed_qkv, b, a, core_attn_out)
+        # The recurrence can write into the CPU core's prefill slice. A nested
+        # call or a second invocation gets independent storage.
+        output = None
+        if direct_output:
+            start = attn_metadata_i.num_decode_tokens
+            stop = start + attn_metadata_i.num_prefill_tokens
+            output = core_attn_out[start:stop].unsqueeze(0)
         scratch.available = reuse and previous is None
         scratch.checkpoints = checkpoints
+        scratch.output = output
         try:
             return core(layer, attn_metadata_i, mixed_qkv, b, a, core_attn_out)
         finally:
             scratch.available = previous
             scratch.checkpoints = previous_checkpoints
+            scratch.output = previous_output
 
     def normalize(x, scale, eps, buffer_name=None):
         if (
@@ -398,10 +560,10 @@ def gdn_recurrent_dispatch(
                 eps,
             )
 
+        tokens = query.size(-3)
         reuse = (
-            apply_norm is not None
-            and getattr(scratch, "available", False)
-            and 2048 < query.size(-3) <= workspace_tokens
+            getattr(scratch, "available", False)
+            and use_workspace(tokens)
             and heads == 16
             and value_heads == 32
             and all(
@@ -412,13 +574,53 @@ def gdn_recurrent_dispatch(
                 for tensor in (query, key, value)
             )
         )
+        out = getattr(scratch, "output", None)
+        if out is not None:
+            scratch.output = None
+            if (
+                out.shape != value.shape
+                or out.device != value.device
+                or out.dtype != value.dtype
+                or not out.is_contiguous()
+            ):
+                out = None
         if reuse:
             scratch.available = False
-            q = normalize(query, width**-0.5, eps, "query")
-            k = normalize(key, 1.0, eps, "key")
-            if not value.is_contiguous():
-                value = allocate("value", value.shape, value.dtype).copy_(value)
-            out = allocate("recurrence_out", value.shape, value.dtype)
+            value_ready = use_strided or value.is_contiguous()
+            if prepare_prefill is None:
+                q = normalize(query, width**-0.5, eps, "query")
+                k = normalize(key, 1.0, eps, "key")
+                if not value_ready:
+                    value = allocate("value", value.shape, value.dtype).copy_(value)
+            else:
+                q = allocate("query", query.shape, torch.float32)
+                k = allocate("key", key.shape, torch.float32)
+                packed = (
+                    value
+                    if value_ready
+                    else allocate("value", value.shape, value.dtype)
+                )
+                prepare_prefill(
+                    query.data_ptr(),
+                    key.data_ptr(),
+                    value.data_ptr(),
+                    q.data_ptr(),
+                    k.data_ptr(),
+                    packed.data_ptr() if packed is not value else None,
+                    tokens,
+                    heads,
+                    value_heads,
+                    query.stride(-3),
+                    key.stride(-3),
+                    value.stride(-3),
+                    eps,
+                    width**-0.5,
+                )
+                value = packed
+                count = "rvv_gdn_prefill_prepare"
+                calls[count] = calls.get(count, 0) + 1
+            if out is None:
+                out = allocate("recurrence_out", value.shape, value.dtype)
             count = "rvv_gdn_prefill_workspace"
             calls[count] = calls.get(count, 0) + 1
         else:
@@ -426,7 +628,8 @@ def gdn_recurrent_dispatch(
             q = normalize(query, width**-0.5, eps)
             k = normalize(key, 1.0, eps)
             value = value.contiguous()
-            out = torch.empty_like(value)
+            if out is None:
+                out = torch.empty_like(value)
         decay = g.float().exp().contiguous()
         beta = beta.float().contiguous()
         offsets = cu_seqlens.to(torch.int32).contiguous()
@@ -447,20 +650,36 @@ def gdn_recurrent_dispatch(
             out.data_ptr(),
         )
         dimensions = (heads, value_heads, width, initial_state.stride(0))
+        if use_strided:
+            dimensions += (value.stride(-3),)
         with scope:
             if checkpoints:
-                _run_checkpoint_recurrence(
-                    op, args, initial_state, offsets, slots, dimensions, checkpoints
-                )
+                if run_checkpoints is not None and _run_native_checkpoints(
+                    run_checkpoints, args, offsets, slots, dimensions, checkpoints
+                ):
+                    native = "rvv_gdn_native_checkpoint_recurrent"
+                    calls[native] = calls.get(native, 0) + 1
+                else:
+                    _run_checkpoint_recurrence(
+                        run_recurrent,
+                        args,
+                        initial_state,
+                        offsets,
+                        slots,
+                        dimensions,
+                        checkpoints,
+                    )
                 name = "rvv_gdn_internal_checkpoints"
                 calls[name] = calls.get(name, 0) + len(checkpoints)
             else:
-                op(*args, offsets.data_ptr(), slots.data_ptr(), sequences, *dimensions)
+                run_recurrent(
+                    *args, offsets.data_ptr(), slots.data_ptr(), sequences, *dimensions
+                )
         return out, initial_state
 
     scope = (
         patch.object(gdn_attention, "_cpu_gdn_attention_nonspec", scoped_core)
-        if apply_norm is not None or prefill_checkpoints
+        if prepare_prefill is not None or apply_norm is not None or prefill_checkpoints
         else nullcontext()
     )
     with patch.object(ops, "chunk_gated_delta_rule_cpu", forward), scope:
@@ -578,20 +797,7 @@ def gdn_decode_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
             # Pass the following prefill rows to the existing path.
             checkpoint = attn_metadata_i.checkpoint
             if checkpoint is not None:
-                assert checkpoint.offsets is not None
-                assert checkpoint.query_lens is not None
-                assert checkpoint.request_rows is not None
-                assert checkpoint.block_cols is not None
-                rows = slice(batch, end_seq)
-                checkpoint = replace(
-                    checkpoint,
-                    checkpoint_offsets=checkpoint.checkpoint_offsets[rows],
-                    state_indices=checkpoint.state_indices[rows],
-                    offsets=checkpoint.offsets[rows],
-                    query_lens=checkpoint.query_lens[rows],
-                    request_rows=checkpoint.request_rows[rows],
-                    block_cols=checkpoint.block_cols[rows],
-                )
+                checkpoint = checkpoint.slice_rows(slice(batch, end_seq))
             prefill = replace(
                 attn_metadata_i,
                 num_decodes=0,
@@ -652,7 +858,7 @@ def gdn_decode_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
 
 @contextmanager
 def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
-    """Fuse Qwen3.6 decode and reuse QKVZ output storage during prefill."""
+    """Fuse Qwen3.6 decode and reuse GDN output storage during prefill."""
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
@@ -796,6 +1002,32 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
             return None
         return slots, conv_state, state, conv_strides, state_strides[0]
 
+    def prefill_core_output(layer, hidden_states):
+        metadata = get_forward_context().attn_metadata
+        meta = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
+        batch = hidden_states.size(0)
+        if (
+            layer._forward_method != layer.forward_cpu
+            or not isinstance(meta, GDNAttentionMetadata)
+            or meta.spec_sequence_masks is not None
+            or meta.num_accepted_tokens is not None
+            or meta.num_prefills == 0
+            or meta.num_actual_tokens != batch
+            or meta.num_prefill_tokens + meta.num_decode_tokens != batch
+        ):
+            return None
+        state_len = layer.kv_cache[0].size(-1 if is_conv_state_dim_first() else -2)
+        if state_len != layer.conv1d.weight.size(-1) - 1:
+            return None
+        # The non-speculative CPU core writes both token ranges in full. The
+        # synchronous output projection consumes this buffer before it is reused.
+        dims = (layer.num_v_heads // layer.tp_size, layer.head_v_dim)
+        output = getattr(qkvz_workspace, "core_output", None)
+        if output is None or output.size(0) < batch or output.shape[1:] != dims:
+            output = hidden_states.new_empty((batch, *dims))
+            qkvz_workspace.core_output = output
+        return output[:batch]
+
     def forward(layer, hidden_states):
         if (
             hidden_states.ndim != 2
@@ -816,7 +1048,18 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
                 linear = getattr(projection, "cpu_linear", None)
                 packed = getattr(linear, "rvv_packed", None)
                 if packed is not None:
-                    with reuse_prefill_projection_output(packed, qkvz_workspace):
+                    with reuse_prefill_projection_output(
+                        packed, qkvz_workspace
+                    ) as owns_workspace:
+                        if owns_workspace:
+                            core_output = prefill_core_output(layer, hidden_states)
+                            if core_output is not None:
+                                key = "rvv_gdn_prefill_core_workspace"
+                                calls[key] = calls.get(key, 0) + 1
+                                with normalize_gdn_output_inplace(core_output):
+                                    return layer.forward_cpu(
+                                        hidden_states, core_attn_out=core_output
+                                    )
                         return baseline(layer, hidden_states)
             return baseline(layer, hidden_states)
         cache_state = decode_state(layer, batch)

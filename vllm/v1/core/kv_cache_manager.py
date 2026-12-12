@@ -548,6 +548,13 @@ class KVCacheManager:
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        mamba_junction = (
+            request.shared_prefix_boundary
+            if request.num_tokens == request.num_prompt_tokens
+            and num_external_computed_tokens == 0
+            and not request.has_encoder_inputs
+            else 0
+        )
 
         if full_sequence_must_fit:
             # First check and fail if the full request sequence won't fit.
@@ -563,6 +570,7 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
+                mamba_junction=mamba_junction,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             if required_blocks > self.block_pool.get_num_free_blocks():
@@ -598,6 +606,7 @@ class KVCacheManager:
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
+            mamba_junction=mamba_junction,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an

@@ -195,7 +195,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         num_hash_lookahead_tokens=0,
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
-        mamba_has_prefill_checkpoint_blocks=bool(checkpoint_blocks),
+        mamba_prefill_checkpoint_blocks=checkpoint_blocks,
         mamba_prefill_checkpoint_alignment=16,
     )
     producer = make_request(
@@ -254,7 +254,7 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
         scheduler_block_size=scheduler_block_size,
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
-        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_blocks=0,
     )
     split = Scheduler._mamba_block_aligned_split
 
@@ -303,7 +303,7 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
         hash_block_size=32,
         mamba_partial_cache_hit=False,
         mamba_shared_prefix_checkpoint=False,
-        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_blocks=0,
     )
     req = make_request("0", [0] * prompt_length, 32, sha256)
     split = Scheduler._mamba_block_aligned_split
@@ -345,7 +345,7 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
         hash_block_size=32,
         mamba_partial_cache_hit=False,
         mamba_shared_prefix_checkpoint=False,
-        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_blocks=0,
     )
     req = make_request("0", [0] * prompt_length, 32, sha256)
     split = Scheduler._mamba_block_aligned_split
@@ -1996,7 +1996,7 @@ def test_mamba_align_split_stops_below_eagle_proof_boundary():
         hash_block_size=hash_block_size,
         mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False,
-        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_blocks=0,
     )
     split = Scheduler._mamba_block_aligned_split
 

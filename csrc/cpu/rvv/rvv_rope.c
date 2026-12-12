@@ -10,6 +10,7 @@
 
 #include "rvv_gdn_kernels.h"
 #include "rvv_linear_kernels.h"
+#include "rvv_moe_codec.h"
 
 static inline vfloat32m4_t widen(const __bf16* x, size_t vl) {
   return __riscv_vfwcvtbf16_f_f_v_f32m4(__riscv_vle16_v_bf16m2(x, vl), vl);
@@ -107,12 +108,15 @@ static inline void prepare_attention_head(
 }
 
 // Q, K, V and the output gate occupy consecutive spans in each output row.
-int rvv_full_attention_input_bf16(
+static int full_attention_input_bf16(
     const __bf16* input, const __bf16* wqkv, const void* q_norm,
     const void* k_norm, const int64_t* positions, const __bf16* cache,
     __bf16* dst, long hidden, long q_heads, long kv_heads, long width,
     long rotary, long cache_rows, long axis_stride, long fp_q, long fp_k,
-    float q_epsilon, float k_epsilon) {
+    float q_epsilon, float k_epsilon, const rvv_codec_matrix* encoded) {
+#if !defined(__riscv_zvbb)
+  (void)encoded;
+#endif
   const long pos = positions[0];
   if (pos < 0 || pos >= cache_rows || positions[axis_stride] != pos ||
       positions[2 * axis_stride] != pos) {
@@ -128,6 +132,12 @@ int rvv_full_attention_input_bf16(
   {
 #pragma omp for schedule(static)
     for (long i = 0; i < qkv_dim; ++i) {
+#if defined(__riscv_zvbb)
+      if (encoded != NULL) {
+        qkv[i] = gemv_dot_bf16_codec(input, rvv_codec_row(encoded, i, hidden), hidden);
+        continue;
+      }
+#endif
       qkv[i] = gemv_dot_bf16(input, wqkv + i * hidden, hidden, tile);
     }
 #pragma omp for schedule(static) nowait
@@ -139,6 +149,32 @@ int rvv_full_attention_input_bf16(
   }
   return 1;
 }
+
+int rvv_full_attention_input_bf16(
+    const __bf16* input, const __bf16* wqkv, const void* q_norm,
+    const void* k_norm, const int64_t* positions, const __bf16* cache,
+    __bf16* dst, long hidden, long q_heads, long kv_heads, long width,
+    long rotary, long cache_rows, long axis_stride, long fp_q, long fp_k,
+    float q_epsilon, float k_epsilon) {
+  return full_attention_input_bf16(
+      input, wqkv, q_norm, k_norm, positions, cache, dst, hidden, q_heads,
+      kv_heads, width, rotary, cache_rows, axis_stride, fp_q, fp_k, q_epsilon,
+      k_epsilon, NULL);
+}
+
+#if defined(__riscv_zvbb)
+int rvv_full_attention_input_codec_bf16(
+    const __bf16* input, const __bf16* wqkv, const void* q_norm,
+    const void* k_norm, const int64_t* positions, const __bf16* cache,
+    __bf16* dst, long hidden, long q_heads, long kv_heads, long width,
+    long rotary, long cache_rows, long axis_stride, long fp_q, long fp_k,
+    float q_epsilon, float k_epsilon, const rvv_codec_matrix* encoded) {
+  return full_attention_input_bf16(
+      input, wqkv, q_norm, k_norm, positions, cache, dst, hidden, q_heads,
+      kv_heads, width, rotary, cache_rows, axis_stride, fp_q, fp_k, q_epsilon,
+      k_epsilon, encoded);
+}
+#endif
 
 int rvv_full_attention_batch_input_bf16(
     const __bf16* input, const __bf16* wqkv, const void* q_norm,
@@ -182,9 +218,13 @@ int rvv_full_attention_batch_input_bf16(
   return 1;
 }
 
-void rvv_full_attention_output_bf16(
+static void full_attention_output_bf16(
     const __bf16* attn, const __bf16* gate, const __bf16* weight,
-    const __bf16* sigmoid, __bf16* output, long k, long n) {
+    const __bf16* sigmoid, __bf16* output, long k, long n,
+    const rvv_codec_matrix* encoded) {
+#if !defined(__riscv_zvbb)
+  (void)encoded;
+#endif
   const size_t tile = __riscv_vsetvlmax_e16m2();
   __bf16 gated[k];
 #pragma omp parallel
@@ -195,10 +235,31 @@ void rvv_full_attention_output_bf16(
     }
 #pragma omp for schedule(static) nowait
     for (long i = 0; i < n; ++i) {
+#if defined(__riscv_zvbb)
+      if (encoded != NULL) {
+        output[i] = gemv_dot_bf16_codec(gated, rvv_codec_row(encoded, i, k), k);
+        continue;
+      }
+#endif
       output[i] = gemv_dot_bf16(gated, weight + i * k, k, tile);
     }
   }
 }
+
+void rvv_full_attention_output_bf16(
+    const __bf16* attn, const __bf16* gate, const __bf16* weight,
+    const __bf16* sigmoid, __bf16* output, long k, long n) {
+  full_attention_output_bf16(attn, gate, weight, sigmoid, output, k, n, NULL);
+}
+
+#if defined(__riscv_zvbb)
+void rvv_full_attention_output_codec_bf16(
+    const __bf16* attn, const __bf16* gate, const __bf16* weight,
+    const __bf16* sigmoid, __bf16* output, long k, long n,
+    const rvv_codec_matrix* encoded) {
+  full_attention_output_bf16(attn, gate, weight, sigmoid, output, k, n, encoded);
+}
+#endif
 
 void rvv_full_attention_batch_output_bf16(
     const __bf16* attn, const __bf16* gate, const __bf16* weight,

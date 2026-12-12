@@ -8,6 +8,9 @@
 #if defined(__APPLE__)
   #include <sys/sysctl.h>
 #endif
+#if defined(__linux__) && defined(__riscv)
+  #include <unistd.h>
+#endif
 
 #include "cpu/cpu_arch_macros.h"
 #include "cpu/utils.hpp"
@@ -298,6 +301,12 @@ class AttentionScratchPad {
     return reinterpret_cast<T*>(thread_scratchpad_ptr + q_buffer_offset_);
   }
 
+  template <typename T>
+  T* get_packed_query_buffer() {
+    return reinterpret_cast<T*>(thread_scratchpad_ptr +
+                                get_thread_scratchpad_size());
+  }
+
   float* get_logits_buffer() {
     return reinterpret_cast<float*>(thread_scratchpad_ptr +
                                     logits_buffer_offset_);
@@ -428,6 +437,20 @@ class AttentionScheduler {
 
   static constexpr int32_t MaxQTileIterNum = 128;
 
+  static int64_t query_tile_cache_size(int64_t reported_cache_size,
+                                       [[maybe_unused]] ISA isa) {
+#if defined(__linux__) && defined(__riscv) && defined(_SC_LEVEL2_CACHE_SIZE)
+    // Some RV64 builds report no L2 through cpuinfo. Use the kernel's
+    // cache size to batch query tiles while preserving KV softmax boundaries.
+    if (reported_cache_size == 0 && isa == ISA::RVV) {
+      static const int64_t available =
+          std::max(0L, sysconf(_SC_LEVEL2_CACHE_SIZE)) / 2;
+      return available;
+    }
+#endif
+    return reported_cache_size;
+  }
+
   torch::Tensor schedule(const ScheduleInput& input) const {
     const bool causal = input.causal;
     const bool is_dynamic_causal = input.dynamic_causal != nullptr;
@@ -445,16 +468,34 @@ class AttentionScheduler {
         ((max_num_q_per_iter * 16 + kv_len_alignment - 1) / kv_len_alignment) *
         kv_len_alignment;
     const int64_t default_tile_size = calcu_default_tile_size(
-        cache_size, input.head_dim, input.elem_size, input.q_buffer_elem_size,
-        input.logits_buffer_elem_size, input.output_buffer_elem_size,
-        max_num_q_per_iter, max_num_q_per_iter);
+        query_tile_cache_size(cache_size, input.isa), input.head_dim,
+        input.elem_size, input.q_buffer_elem_size, input.logits_buffer_elem_size,
+        input.output_buffer_elem_size, max_num_q_per_iter, max_num_q_per_iter);
     const auto request_causal = [&](const int32_t req_id) {
       return is_dynamic_causal ? input.dynamic_causal[req_id] != 0 : causal;
     };
+    const int32_t short_decode_group = [&]() {
+      if (input.isa != ISA::RVV || input.head_dim != 256 ||
+          input.num_heads_q != 16 || input.num_heads_kv != 2 ||
+          input.elem_size != sizeof(c10::BFloat16) || input.num_reqs <= 0 ||
+          input.num_reqs > 2 || thread_num < input.num_reqs * 8 ||
+          sliding_window_size != -1 || !causal || is_dynamic_causal) {
+        return 0;
+      }
+      for (int32_t req = 0; req < input.num_reqs; ++req) {
+        if (request_q_token_num(req) != 1 ||
+            input.seq_lens[req] > min_split_kv_len) {
+          return 0;
+        }
+      }
+      // Split the heads of short queries to fill the team without splitting KV.
+      return 2;
+    }();
     // Pack all query heads of a KV head into one iteration when they fit.
     // Divisible groups pack any query length; other groups pack only queries
     // that fit one iteration. Groups larger than an iteration use MHA.
     const auto request_q_head_group = [&](const int32_t req_id) {
+      if (short_decode_group) return short_decode_group;
       if (original_q_head_per_kv > max_num_q_per_iter) {
         return 1;
       }
@@ -869,8 +910,16 @@ class AttentionScheduler {
                     input.output_buffer_elem_size, max_num_q_per_iter,
                     rounded_q_head_tile_size, n);
 
-          max_attention_scratchpad_size = std::max(
-              max_attention_scratchpad_size, sc.get_thread_scratchpad_size());
+          int64_t thread_size = sc.get_thread_scratchpad_size();
+#if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+          if (input.isa == ISA::RVV && input.head_dim == 256 &&
+              input.elem_size == sizeof(__bf16) && curr_q_heads_per_kv == 8 &&
+              actual_q_token_num > 1) {
+            thread_size += sizeof(__bf16) * q_head_tile_size * input.head_dim;
+          }
+#endif
+          max_attention_scratchpad_size =
+              std::max(max_attention_scratchpad_size, thread_size);
         }
       }
 
@@ -1012,6 +1061,22 @@ class AttentionScheduler {
   }
 };
 
+inline constexpr int32_t RvvTiledValueWidth = 128;
+inline constexpr int32_t RvvPrefillPairedMinKvTokens = 8192;
+
+#if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+extern "C" void cpu_attn_rvv_bf16_qk32_packed(
+    const void* query, const void* key, float* logits, int64_t ldb, int64_t ldc);
+extern "C" void cpu_attn_rvv_bf16_pv8_tiled_pair(
+    const float (*probability)[8 * 32], const void* const* value,
+    const float (*rescale)[8], const uint8_t* rescale_mask, float* output,
+    bool accumulate);
+extern "C" void cpu_attn_rvv_bf16_pv16_tiled_pair(
+    const float (*probability)[16 * 32], const void* const* value,
+    const float (*rescale)[16], const uint16_t* rescale_mask, float* output,
+    bool accumulate);
+#endif
+
 struct AttentionInput {
   AttentionMetadata* metadata;
   int32_t num_tokens;
@@ -1046,6 +1111,7 @@ struct AttentionInput {
   float v_scale_fp8 = 1.0f;
   // FP8 query scale (used by AMX_FP8 which quantizes query inside the kernel)
   float q_scale_fp8 = 1.0f;
+  bool tiled_kv = false;
 };
 
 #define DEFINE_CPU_ATTENTION_PARAMS                                         \
@@ -1063,7 +1129,8 @@ struct AttentionInput {
       const int32_t left_window_size, const int32_t right_window_size,      \
       float scale, const float softcap_scale,                               \
       const float *__restrict__ alibi_slopes, const bool is_first_iter,     \
-      const bool use_sink, const bool debug_info, const bool qk_bf16
+      const bool use_sink, const bool debug_info, const bool qk_bf16,      \
+      const bool tiled_kv, [[maybe_unused]] const void* packed_query
 
 #define CPU_ATTENTION_PARAMS                                                  \
   q_heads_buffer, k_head_cache_ptr, v_head_cache_ptr, logits_buffer,          \
@@ -1072,7 +1139,7 @@ struct AttentionInput {
       kv_cache_num_blocks_stride, q_head_num, q_token_num, q_tile_start_pos,  \
       q_heads_per_kv, block_size, left_window_size, right_window_size, scale, \
       softcap_scale, alibi_slopes, is_first_iter, use_sink, debug_info,       \
-      qk_bf16
+      qk_bf16, tiled_kv, packed_query
 
 enum class AttentionGemmPhase { QK, PV };
 
@@ -1196,10 +1263,12 @@ class AttentionMainLoop {
     //  - use_sink
     //  - debug_info
     void operator()(DEFINE_CPU_ATTENTION_PARAMS) {
+      const bool use_tiled_kv = ISAType == ISA::RVV && tiled_kv;
       // k_cache_token_group_stride: stride of K cache when move to next
       // BlockSizeAlignment tokens in a block
       const int64_t k_cache_token_group_stride =
-          attention_impl_t::k_cache_token_group_stride(block_size);
+          use_tiled_kv ? blocksize_alignment * head_dim
+                       : attention_impl_t::k_cache_token_group_stride(block_size);
       // v_cache_token_group_stride: stride of V cache when move to next
       // BlockSizeAlignment tokens in a block
       const int64_t v_cache_token_group_stride =
@@ -1247,8 +1316,9 @@ class AttentionMainLoop {
             if constexpr (ISAType == ISA::RVV) {
               tile_gemm_t::template gemm<AttentionGemmPhase::QK, head_dim>(
                   q_head_num, q_heads_buffer, k_cache_block_ptr,
-                  curr_logits_buffer, head_dim, block_size, kv_tile_token_num,
-                  block_size, head_dim, false, qk_bf16);
+                  curr_logits_buffer, head_dim,
+                  use_tiled_kv ? blocksize_alignment : block_size, kv_tile_token_num,
+                  block_size, head_dim, false, qk_bf16, packed_query);
             } else {
               tile_gemm_t::template gemm<AttentionGemmPhase::QK, head_dim>(
                   q_head_num, q_heads_buffer, k_cache_block_ptr,
@@ -1360,14 +1430,35 @@ class AttentionMainLoop {
             // output_tile = p_tile @ v_tile, [MaxQHeadNumPerIteration,
             // HeadDimAlignment] = [MaxQHeadNumPerIteration, block_size] @
             // [block_size, HeadDimAlignment]
-            tile_gemm_t::template gemm<AttentionGemmPhase::PV, -1>(
-                q_head_num, curr_prob_buffer, v_cache_block_ptr,
-                curr_partial_q_buffer, prob_buffer_stride, head_dim, head_dim,
-                block_size, curr_token_num, accum_c);
+            if (use_tiled_kv) {
+              // Each 32-token group stores contiguous 128-column V rows.
+              // Continue the same FP32 accumulation across group boundaries.
+              const int32_t column = head_dim_group_idx * headdim_alignment;
+              const int32_t col_offset =
+                  column / RvvTiledValueWidth * RvvTiledValueWidth *
+                      blocksize_alignment +
+                  column % RvvTiledValueWidth;
+              for (int32_t group = 0; group < curr_group_num_in_block; ++group) {
+                tile_gemm_t::template gemm<AttentionGemmPhase::PV, -1>(
+                    q_head_num,
+                    curr_prob_buffer + group * blocksize_alignment *
+                                           probability_token_stride,
+                    v_cache_block_ptr + group * v_cache_token_group_stride +
+                        col_offset,
+                    curr_partial_q_buffer, prob_buffer_stride, RvvTiledValueWidth,
+                    head_dim, block_size, blocksize_alignment,
+                    accum_c || group > 0);
+              }
+            } else {
+              tile_gemm_t::template gemm<AttentionGemmPhase::PV, -1>(
+                  q_head_num, curr_prob_buffer, v_cache_block_ptr,
+                  curr_partial_q_buffer, prob_buffer_stride, head_dim, head_dim,
+                  block_size, curr_token_num, accum_c);
+              v_cache_block_ptr += v_cache_head_group_stride;
+            }
 
             // Update
             curr_partial_q_buffer += headdim_alignment;
-            v_cache_block_ptr += v_cache_head_group_stride;
           }
 
           // Update
@@ -1380,6 +1471,56 @@ class AttentionMainLoop {
         }
       }
     }
+
+#if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+    template <int32_t query_tokens>
+    void execute_paired_rvv_attention(
+        const void* packed_query, const kv_cache_t* key_cache,
+        const kv_cache_t* value_cache, float* output, float* max_buffer,
+        float* sum_buffer, const int32_t* block_table, int32_t kv_end_pos,
+        int32_t tile_start, int32_t query_pos, int32_t block_size,
+        int64_t cache_block_stride, bool first_tile) {
+      static_assert(query_tokens == 1 || query_tokens == 2);
+      constexpr int32_t tokens = 32;
+      constexpr int32_t heads_per_kv = 8;
+      constexpr int32_t heads = query_tokens * heads_per_kv;
+      alignas(64) float probability[2][heads * tokens];
+      float rescale[2][heads];
+      std::conditional_t<query_tokens == 1, uint8_t, uint16_t>
+          rescale_mask[2] = {};
+      const void* values[2];
+      for (int32_t tile = 0; tile < 2; ++tile) {
+        const int32_t pos = tile_start + tile * tokens;
+        const int64_t page = block_table[pos / block_size];
+        const int64_t offset = page * cache_block_stride +
+                               (pos % block_size) * head_dim;
+        cpu_attn_rvv_bf16_qk32_packed(packed_query, key_cache + offset,
+                                      probability[tile], tokens, tokens);
+        if constexpr (query_tokens == 2) {
+          cpu_attn_rvv_bf16_qk32_packed(
+              static_cast<const __bf16*>(packed_query) +
+                  heads_per_kv * head_dim,
+              key_cache + offset, probability[tile] + heads_per_kv * tokens,
+              tokens, tokens);
+        }
+        apply_mask(probability[tile], tokens, query_pos, kv_end_pos, pos,
+                   pos + tokens, query_tokens, heads_per_kv, -1, 0);
+        // Preserve each 32-token Softmax update. Apply the output rescale
+        // while its PV accumulators are still in registers.
+        apply_softmax<true>(probability[tile], output, max_buffer, sum_buffer,
+                            tokens, heads, tokens, first_tile && tile == 0,
+                            false, rescale[tile], &rescale_mask[tile]);
+        values[tile] = value_cache + offset;
+      }
+      if constexpr (query_tokens == 1) {
+        cpu_attn_rvv_bf16_pv8_tiled_pair(probability, values, rescale,
+                                        rescale_mask, output, !first_tile);
+      } else {
+        cpu_attn_rvv_bf16_pv16_tiled_pair(probability, values, rescale,
+                                         rescale_mask, output, !first_tile);
+      }
+    }
+#endif
 
     void apply_mask(logits_buffer_t* __restrict__ logits_buffer,
                     const int64_t logits_buffer_stride,
@@ -1433,13 +1574,15 @@ class AttentionMainLoop {
       }
     }
 
+    template <bool defer_output_rescale = false, typename RescaleMask = uint8_t>
     void apply_softmax(logits_buffer_t* __restrict__ logits_buffer,
                        float* __restrict__ partial_q_buffer,
                        float* __restrict__ max_buffer,
                        float* __restrict__ sum_buffer,
                        const int64_t logits_buffer_stride, int32_t q_head_num,
                        int32_t kv_tile_token_num, bool is_first_iter,
-                       bool use_sink) {
+                       bool use_sink, float* output_rescale = nullptr,
+                       RescaleMask* rescale_mask = nullptr) {
 #ifdef DEFINE_FAST_EXP
       DEFINE_FAST_EXP
       bool constexpr IsReducedPrecision =
@@ -1548,21 +1691,25 @@ class AttentionMainLoop {
         if (need_rescale) {
           // compute rescale factor
           rescale_factor = std::exp(rescale_factor);
-          vec_op::FP32Vec16 rescale_factor_vec(rescale_factor);
 
           // rescale sum
           new_sum_val += rescale_factor * init_sum_val;
 
           // rescale output
           if (!is_first_iter) {
-            float* __restrict__ curr_partial_q_buffer_iter =
-                curr_partial_q_buffer;
-            for (int32_t j = 0; j < head_vec_num; ++j) {
-              vec_op::FP32Vec16 vec(curr_partial_q_buffer_iter);
-              vec = vec * rescale_factor_vec;
-              vec.save(curr_partial_q_buffer_iter);
-
-              curr_partial_q_buffer_iter += 16;
+            if constexpr (defer_output_rescale) {
+              output_rescale[i] = rescale_factor;
+              *rescale_mask |= 1 << i;
+            } else {
+              vec_op::FP32Vec16 rescale_factor_vec(rescale_factor);
+              float* __restrict__ curr_partial_q_buffer_iter =
+                  curr_partial_q_buffer;
+              for (int32_t j = 0; j < head_vec_num; ++j) {
+                vec_op::FP32Vec16 vec(curr_partial_q_buffer_iter);
+                vec = vec * rescale_factor_vec;
+                vec.save(curr_partial_q_buffer_iter);
+                curr_partial_q_buffer_iter += 16;
+              }
             }
           }
         } else {
@@ -1746,7 +1893,9 @@ class AttentionMainLoop {
       const int64_t available_cache_size = cpu_utils::get_available_l2_size();
       const int32_t default_tile_size =
           AttentionScheduler::calcu_default_tile_size(
-              available_cache_size, head_dim, sizeof(kv_cache_t),
+              AttentionScheduler::query_tile_cache_size(available_cache_size,
+                                                       metadata.isa),
+              head_dim, sizeof(kv_cache_t),
               sizeof(q_buffer_t), sizeof(logits_buffer_t),
               sizeof(partial_output_buffer_t), max_q_head_num_per_iter,
               max_q_head_num_per_iter);
@@ -1907,11 +2056,28 @@ class AttentionMainLoop {
                     curr_q_heads_per_kv, q_token_num_stride, q_head_num_stride,
                     scale);
               }
+              // Pack the scaled query heads once for all KV blocks in this
+              // work item.
+              void* query_pack = nullptr;
+#if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+              constexpr bool has_query_pack = ISAType == ISA::RVV &&
+                  head_dim == 256 && std::is_same_v<kv_cache_t, c10::BFloat16>;
+              alignas(64) __bf16 packed_query[has_query_pack ? 8 * 256 : 1];
+              if constexpr (has_query_pack) {
+                if (curr_q_heads_per_kv == 8) {
+                  query_pack =
+                      actual_q_token_num == 1
+                          ? packed_query
+                          : buffer_manager.get_packed_query_buffer<__bf16>();
+                }
+              }
+#endif
               bool qk_bf16 = false;
               if constexpr (ISAType == ISA::RVV) {
                 qk_bf16 = attn_impl.can_use_bf16_qk(
                     q_buffer, static_cast<int64_t>(q_head_tile_size) * head_dim,
-                    rounded_kv_tile_end_pos - rounded_kv_tile_start_pos);
+                    rounded_kv_tile_end_pos - rounded_kv_tile_start_pos,
+                    query_pack);
               }
 
               if (use_sink) {
@@ -1961,13 +2127,30 @@ class AttentionMainLoop {
                 }
               }
 
+              int32_t kv_step = kv_tile_size;
+#if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+              bool paired_rvv_attention = false;
+              if constexpr (has_query_pack && !scale_on_logits) {
+                const bool pair_prefill = curr_max_q_token_num_per_iter <= 2 &&
+                    rounded_kv_tile_end_pos - rounded_kv_tile_start_pos >=
+                        RvvPrefillPairedMinKvTokens;
+                paired_rvv_attention =
+                    kv_tile_size == 32 && input->tiled_kv && qk_bf16 &&
+                    query_pack != nullptr &&
+                    (q_end - q_start == 1 || pair_prefill) &&
+                    current_group_causal && sliding_window_size == -1 &&
+                    softcap_scale == 0.0f && curr_alibi_slopes == nullptr &&
+                    s_aux == nullptr;
+                if (paired_rvv_attention) kv_step = 64;
+              }
+#endif
               // compute loop
               for (int32_t kv_tile_pos = rounded_kv_tile_start_pos;
                    kv_tile_pos < rounded_kv_tile_end_pos;
-                   kv_tile_pos += kv_tile_size) {
+                   kv_tile_pos += kv_step) {
                 const int32_t kv_tile_pos_left = kv_tile_pos;
                 const int32_t kv_tile_pos_right = std::min(
-                    kv_tile_pos_left + kv_tile_size, rounded_kv_tile_end_pos);
+                    kv_tile_pos_left + kv_step, rounded_kv_tile_end_pos);
                 for (int32_t q_head_tile_token_offset = 0;
                      q_head_tile_token_offset < actual_q_token_num;
                      q_head_tile_token_offset +=
@@ -2042,6 +2225,41 @@ class AttentionMainLoop {
                   //             aligned_actual_kv_tile_pos_right);
                   // }
 
+#if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+                  if constexpr (has_query_pack && !scale_on_logits) {
+                    if (paired_rvv_attention && actual_kv_token_num == 64) {
+                      Attention<typename attention_impl_t::TileGemm> attention;
+                      const auto* query = static_cast<const __bf16*>(query_pack) +
+                                          q_tile_head_offset * head_dim;
+                      if (q_tile_token_num == 1) {
+                        attention.template execute_paired_rvv_attention<1>(
+                            query, curr_k_cache, curr_v_cache,
+                            curr_partial_q_buffer, curr_max_buffer, curr_sum_buffer,
+                            curr_block_table, kv_end_pos,
+                            aligned_actual_kv_tile_pos_left, q_tile_pos_left,
+                            block_size, kv_cache_block_num_stride,
+                            first_iter_flag[q_iter_idx]);
+                      } else {
+                        attention.template execute_paired_rvv_attention<2>(
+                            query, curr_k_cache, curr_v_cache,
+                            curr_partial_q_buffer, curr_max_buffer, curr_sum_buffer,
+                            curr_block_table, kv_end_pos,
+                            aligned_actual_kv_tile_pos_left, q_tile_pos_left,
+                            block_size, kv_cache_block_num_stride,
+                            first_iter_flag[q_iter_idx]);
+                      }
+                      first_iter_flag[q_iter_idx] = false;
+                      continue;
+                    }
+                  }
+#endif
+                  const void* packed_tile = nullptr;
+#if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+                  if (qk_bf16 && query_pack != nullptr) {
+                    packed_tile = static_cast<const __bf16*>(query_pack) +
+                                  q_tile_head_offset * head_dim;
+                  }
+#endif
                   attn_impl.template execute_attention<Attention>(
                       curr_q_heads_buffer, curr_k_cache, curr_v_cache,
                       logits_buffer, curr_partial_q_buffer, curr_max_buffer,
@@ -2053,7 +2271,7 @@ class AttentionMainLoop {
                       block_size, sliding_window_left, sliding_window_right,
                       scale, softcap_scale, curr_alibi_slopes,
                       first_iter_flag[q_iter_idx], use_sink, debug_info,
-                      qk_bf16);
+                      qk_bf16, input->tiled_kv, packed_tile);
                   first_iter_flag[q_iter_idx] = false;
                 }
               }

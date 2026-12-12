@@ -910,6 +910,150 @@ run on EVB2, four requests each used 512 input tokens and generated 128 output
 tokens. The workload generated 512 tokens in about 26.63 seconds for
 19.23 output tok/s. The four-request decode interval reached 31.8 output tok/s.
 
+The Qwen3.6 BF16 EVB2 wheel can also run eligible projections on four PACC
+devices. Build the RVV128 BF16 wheel with `VLLM_QWEN36_PACC_SDK` set to the PACC
+Mini Demo root containing `include/pacc.h` and `lib/libpacc_runtime.a`. Set
+`VLLM_QWEN36_SKL` to a SiFive Kernel Library source checkout to compile its
+FP32 RVV SwiGLU for the CPU path.
+
+Run the same offline cases with and without `RVV_PACC=1`. The PACC worker
+requires read/write access to `/dev/pacc0` through `/dev/pacc3`. It dispatches
+wide BF16 projections at 64 activation rows and shared-expert projections at
+128 rows. On full 256-row panels of the wide projections, X390 keeps the
+activation tiles in SRAM and reuses each weight load across four 64-row tiles.
+Short tails can use all four devices by columns after the main panels in the
+same submission.
+Small decode batches and the LM head use CPU kernels. Eligible prefill steps
+can split GDN recurrence across P870 and PACC. Set `RVV_PACC_ATTN=1` to enable
+the hybrid paged attention path for eligible long prefill steps. With the
+packed down-weight codec enabled, prefill steps of at
+least 512 rows dispatch expert groups with at least 128 routes to the PACCs while
+host threads process the smaller groups. The selected groups run BF16 W13 with
+FP32 output, CPU FP32 SwiGLU, and XSfmm FP32 W2. The host restores the original
+BF16 down-weights from the lossless codec. Each PACC widens its tile panel to
+FP32 in local SRAM. The CPU reduces the routed outputs.
+
+Use `RVV_PACC_MOE_W2=0` to keep W2 on the CPU, `RVV_PACC_SHARED_EXPERT=0` to
+keep the shared-expert projections on the CPU, or `RVV_PACC_MOE=0` to run all
+routed experts on the CPU. For throughput measurements with prompts around
+2048 tokens or multiple 512-token prompts, use `--max-num-batched-tokens 2048`
+to allow wider prefill steps. Compare input-step wall time and decode latency
+at the scheduler budgets that match the target load.
+
+With `RVV_DECODER_LAYER=1` and paired PACC projections enabled, Qwen3.6 greedy
+prefill chunks of at least 512 tokens can use the final layer's K/V columns
+alone. Every request in the step must still have prompt tokens pending. The
+projection reuses the already packed weights and writes the normal paged K/V
+layout. Steps requiring hidden-state output, prompt scores, or other sampling
+modes use the full layer.
+
+Set `RVV_PACC_W2_CACHE_MIB=4096` with PACC expert W2 enabled to reserve a
+bounded cache of losslessly compressed W2 weights. Each layer gets an equal
+share of the budget, rounded down to whole 1696 KiB expert slots. Four adjacent
+weight panels share space within each slot. The host fills the cache during
+prefill, and the X390 expands cached panels into its local SRAM. Experts with
+a panel group that exceeds its allotted space use on-demand BF16 packing.
+Recent routed row counts determine which experts each layer retains. Measure
+the first and later requests with cold prompt prefixes to distinguish weight
+reuse from prefix caching.
+
+Set `RVV_GDN_PROJECTION_CODEC=1` with `RVV_DECODER_LAYER=1` to encode the QKVZ
+weights for fused Qwen3.6 BF16 decode batches of up to eight requests. Single-row
+decode also uses lossless output-projection weights. The worker encodes these
+layouts during model loading and retains the original weights for fallback and
+prefill. The worker log reports the extra resident weight bytes.
+
+Set `RVV_GDN_JUNCTION_CHECKPOINT=1` with `RVV_GDN_PREFILL_CHECKPOINT=1` to
+benchmark saving an aligned shared-prefix state and the tail checkpoint in one
+text prefill. This applies to synchronous requests using the local KV cache
+and standard decoding. Changing the prefill split can affect continuation
+log probabilities and greedy tokens, so include resumed requests in the
+comparison.
+
+Set `RVV_ATTN_PROJECTION_CODEC=1` with `RVV_DECODER_LAYER=1` to encode the QKV
+and output weights for single-row full attention. Qwen3.6-35B-A3B BF16 stores
+about 396 MiB of encoded weights at load time. The fused kernels restore the
+BF16 bits before accumulating in FP32.
+
+Set `RVV_MOE_CODEC_THP=1` with the expert weight codec enabled to request Linux
+transparent huge pages for the row-major expert weight payloads. The kernel can
+back the mappings with ordinary pages when huge pages are unavailable.
+
+Set `RVV_PACC_ATTN=1` alongside `RVV_PACC=1` to enable concurrent P870 and
+PACC attention for eligible single-request BF16 prefills. The CPU processes
+the earlier query rows while the four devices process the later rows from
+the same paged KV cache. Decode, mixed batches, and other attention layouts
+use the CPU attention kernel. The offline JSON reports the number of these
+calls in `pacc_hybrid_attention`.
+
+```bash
+RVV_PACC=0 ./bench-qwen36-evb2-offline.sh --greedy --repeats 3 \
+  --case 1,512,32 --case 4,512,128 --output-json /tmp/evb2-cpu.json
+RVV_PACC=1 ./bench-qwen36-evb2-offline.sh --greedy --repeats 3 \
+  --case 1,512,32 --case 4,512,128 --output-json /tmp/evb2-pacc.json
+```
+
+The benchmark resets cached prefixes before each trial. Its JSON records the
+scheduler step times, wall-clock time, generated token IDs, and measured PACC
+calls per trial. For a numerical comparison, add `--logprobs 5` to both runs.
+Greedy token choices can differ across BF16 execution paths.
+
+On EVB2 on 2026-12-09, the three-trial median for one request with 512
+input and 32 output tokens was 186.96 input tok/s with CPU RVV and 269.09
+with four PACCs. With four requests of 512 input and 128 output tokens, the
+pure decode rate was 31.18 versus 31.40 output tok/s and end-to-end throughput
+was 18.94 versus 21.80 output tok/s. The hybrid trial with one 512-token
+request recorded 80 PACC dense projections and 312 PACC W13 expert groups.
+
+Run the EVB2 context matrix with `--context-matrix`. It tests 512, 2048, 4096,
+16384, 32768, and 131072 input tokens at concurrency 1, 2, and 4. Every request
+generates 1024 tokens. The matrix uses the Qwen3.6 RVV worker, a 132096-token
+maximum sequence length, a 16 GiB KV cache, and a 4096-token scheduling budget
+with a 4104-token batch buffer. Each batch starts with a cleared prefix cache
+and uses distinct seeded token ID prompts for its requests.
+
+```bash
+EVB2_DEPLOY_DIR=/home/ubuntu/qwen_vllm RVV_PACC=1 RVV_PACC_ATTN=1 \
+  RVV_GDN_PROJECTION_CODEC=1 RVV_ATTN_PROJECTION_CODEC=1 RVV_LM_HEAD_GREEDY=1 \
+  RVV_GDN_JUNCTION_CHECKPOINT=1 ./bench-qwen36-evb2-offline.sh \
+  --context-matrix --greedy --output-jsonl /tmp/evb2-context-matrix.jsonl
+```
+
+- **TTFT** is the median across requests of the time from batch submission to
+  delivery of each request's first token.
+- **Prefill input throughput** divides the total scheduled input tokens by the
+  total engine time of iterations that processed input, including mixed prefill
+  and decode iterations.
+- **TPOT** is the median across requests of the mean interval from their first
+  output token through their last.
+- **Decode output throughput** divides the group's output tokens after the
+  first per request by the wall time from the first output in the batch to the
+  last. It includes time spent on overlapping prefill when the requests finish
+  prefill at different times.
+
+The summary prints a table for each metric, with concurrency down the rows
+and per-request workloads across the columns, from `in512-out1K` through
+`in128K-out1K`. 1K equals 1024 tokens. Repeated trials get separate rows.
+`--output-jsonl` writes each validated trial as it completes. Pass explicit
+`--case REQUESTS,INPUT,OUTPUT` entries with `--context-matrix` to select
+workloads under the matrix settings. Explicit cases support up to eight
+concurrent requests, with request capacity sized to the largest case.
+
+For staggered text requests, select
+`--scheduler-cls vllm.v1.core.sched.rvv_scheduler.RVVLayeredPrefillScheduler`
+with the Qwen3.6 RVV worker, `--enforce-eager`, and `--no-async-scheduling`.
+The scheduler keeps a prefill batch's token shape and runs ready decoders
+between groups of layers. A batch of short prompts can use the same path
+when their combined token count reaches the prefill threshold. The scheduler
+targets a 900 ms decode interval using recent step timings. A long individual
+layer or decode step can exceed that target.
+
+The suspended batch holds its KV and GDN slots until it completes or is
+discarded. New prefixes become reusable after the forward pass completes.
+Single requests and batches with no ready decoder use the regular forward
+path. A forced prefix-cache reset that would preempt a suspended batch
+returns false and can be retried after the batch completes.
+
 #### VisionArena Benchmark for Vision Language Models
 
 ```bash

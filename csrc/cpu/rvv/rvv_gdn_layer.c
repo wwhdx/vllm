@@ -5,37 +5,108 @@
 
 #include "rvv_gdn_kernels.h"
 #include "rvv_linear_kernels.h"
+#include "rvv_moe_codec.h"
 
 #if defined(RVV_TARGET_EVB2)
   #include <omp.h>
 #endif
 
+#if defined(__riscv_zvbb)
+static inline void linear_codec_tile(
+    const __bf16* x, PackedRow encoded, __bf16* output, long batch, long k,
+    long n, long block_k, __bf16* decoded) {
+  enum { tile = 16 };
+  const uint8_t* src = encoded.payload;
+  float partial[16 * tile];
+  for (long start = 0; start < k; start += block_k) {
+    const long count = k - start < block_k ? k - start : block_k;
+    src = unpack_codec_blocks(encoded.headers + start * tile / RVV_CODEC_BLOCK,
+                              src, count * tile, decoded, false);
+    // Both groups use the same L1 buffer. Keep full FP32 sums between blocks.
+    for (long row = 0; row < batch; row += 4) {
+      const long rows = batch - row < 4 ? batch - row : 4;
+      gemm_bf16_tile_row_block(x + row * k, decoded, output + row * n,
+                              k, n, tile, tile, start, start + count, rows,
+                              partial + row * tile);
+    }
+  }
+}
+#endif
+
+int rvv_gdn_has_chunked_projection_codec(void) {
+#if defined(RVV_TARGET_EVB2) && defined(__riscv_zvbb)
+  return __riscv_vsetvlmax_e16m2() == 16;
+#else
+  return 0;
+#endif
+}
+
 static inline void linear_tile(const __bf16* x, const __bf16* weight,
                                __bf16* output, long batch, long k, long n,
                                long col, long step, long tile,
-                               bool prefer_five_rows) {
+                               bool prefer_five_rows,
+                               const rvv_codec_matrix* encoded, __bf16* decoded,
+                               long codec_block_k, bool paired_gemv) {
+#if defined(__riscv_zvbb)
+  if (paired_gemv) {
+    const long end = n - col < step ? n : col + step;
+    for (long row = col; row < end; ++row) {
+      const PackedRow weights =
+          encoded != NULL ? rvv_codec_row(encoded, row, k) : (PackedRow){0};
+      const __bf16* raw = encoded == NULL ? weight + row * k : NULL;
+      gemv_dot_bf16_decode_pair(x, raw, weights, k, output + row,
+                               output + n + row);
+    }
+    return;
+  }
+#endif
   if (batch == 1) {
     const long end = n - col < step ? n : col + step;
+#if defined(__riscv_zvbb)
+    if (encoded != NULL) {
+      for (long row = col; row < end; ++row) {
+        output[row] = gemv_dot_bf16_codec(x, rvv_codec_row(encoded, row, k), k);
+      }
+      return;
+    }
+#endif
     for (long row = col; row < end; ++row) {
       output[row] = gemv_dot_bf16(x, weight + row * k, k, tile);
     }
   } else {
-    gemm_bf16_tile_rows(x, weight + col * k, output, batch, k, n, col, tile,
-                       prefer_five_rows);
+#if defined(__riscv_zvbb)
+    if (encoded != NULL && codec_block_k) {
+      linear_codec_tile(x, rvv_codec_row(encoded, col / tile, k * tile),
+                        output + col, batch, k, n, codec_block_k, decoded);
+      return;
+    }
+    const __bf16* packed = packed_bf16_tile(weight, encoded, col / tile, k * tile, decoded);
+#else
+    const __bf16* packed = weight + col * k;
+#endif
+    gemm_bf16_tile_rows(x, packed, output, batch, k, n, col, tile, prefer_five_rows);
   }
 }
 
-// Each row is one decode token at a distinct state slot. Use the same
-// accumulation order as the separate single-row or packed projections.
-static int gdn_layer_bf16(
+static int gdn_decode_layer(
     const __bf16* x, const __bf16* qkvz_weight, const __bf16* ba_weight,
     const __bf16* conv_weight, const float* a_log, const __bf16* dt_bias,
     const void* norm_weight, const __bf16* out_weight, const float* silu,
     __bf16* conv_cache, float* state_cache, const int32_t* slots, __bf16* output,
     long hidden, long heads, long value_heads, long width, long slot_count,
     long conv_slot_stride, long channel_stride, long time_stride,
-    long state_slot_stride, long fp32_norm, long batch, float epsilon) {
-  for (long i = 0; i < batch; ++i) {
+    long state_slot_stride, long fp32_norm, long batch, float epsilon,
+    const rvv_gdn_projection_codec* projections,
+    const RvvGdnDecodeCheckpoint* checkpoint) {
+  if (batch < 1 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
+  if (batch > RVV_DECODE_STACK_ROWS &&
+      (hidden != 2048 || heads != 16 || value_heads != 32 || width != 128)) {
+    return 0;
+  }
+  const bool paired = checkpoint != NULL;
+  const long requests = paired ? batch / 2 : batch;
+  const bool paired_gemv = paired && requests == 1;
+  for (long i = 0; i < requests; ++i) {
     if (slots[i] <= 0 || slots[i] >= slot_count) return 0;
     for (long j = 0; j < i; ++j) {
       if (slots[i] == slots[j]) return 0;
@@ -49,7 +120,7 @@ static int gdn_layer_bf16(
   const long head_group = value_heads / heads;
   const long tile = (long)__riscv_vsetvlmax_e16m2();
   const bool blocked_state = rvv_gdn_state_uses_blocks(width, tile);
-  const long linear_step = batch == 1 ? 1 : tile;
+  const long linear_step = batch == 1 || paired_gemv ? 1 : tile;
   const float scale = (float)(1.0 / sqrt((double)width));
 #if defined(RVV_TARGET_EVB2)
   const bool qwen36_qkvz = tile == 16 && hidden == 2048 &&
@@ -62,6 +133,28 @@ static int gdn_layer_bf16(
   const bool prefer_five_rows = false;
   const bool interleave_qkvz = false;
 #endif
+  const rvv_codec_matrix* qkvz_codec = NULL;
+  const rvv_codec_matrix* out_codec = NULL;
+  long codec_block_k = 0;
+#if defined(__riscv_zvbb)
+  if (projections != NULL && requests <= 8 && tile == 16 && hidden == 2048 &&
+      projected_dim == 12288 && value_dim == 4096) {
+#if defined(RVV_TARGET_EVB2)
+    if (requests >= 2 && requests <= 4) codec_block_k = 128;
+    if (requests == 8) codec_block_k = 256;
+#endif
+    if (projections->qkvz.headers != NULL) qkvz_codec = &projections->qkvz;
+    if ((requests == 1 || codec_block_k) && projections->out.headers != NULL) {
+      out_codec = &projections->out;
+    }
+  }
+#endif
+  long decoded_elements = 1;
+  if (codec_block_k && (qkvz_codec != NULL || out_codec != NULL)) {
+    decoded_elements = codec_block_k * tile;
+  } else if (requests > 1 && qkvz_codec != NULL) {
+    decoded_elements = hidden * tile;
+  }
   const size_t projected_count = (size_t)batch * projected_dim;
   const size_t ba_count = (size_t)batch * ba_dim;
   const size_t elements = projected_count + ba_count + (size_t)batch * value_dim;
@@ -76,10 +169,12 @@ static int gdn_layer_bf16(
   __bf16* normalized = ba + ba_count;
 #pragma omp parallel
   {
+    // Keep a single expanded weight tile per thread and reuse it across rows.
+    _Alignas(64) __bf16 decoded[decoded_elements];
 #pragma omp for schedule(static) nowait
     for (long col = 0; col < ba_dim; col += linear_step) {
       linear_tile(x, ba_weight, ba, batch, hidden, ba_dim, col, linear_step,
-                  tile, false);
+                  tile, false, NULL, NULL, 0, paired_gemv);
     }
 #pragma omp for schedule(static)
     for (long offset = 0; offset < projected_dim; offset += tile) {
@@ -92,9 +187,20 @@ static int gdn_layer_bf16(
         col = part == 2 ? channels + group : 2 * group + part * tile;
       }
       linear_tile(x, qkvz_weight, projected, batch, hidden, projected_dim,
-                  col, tile, tile, prefer_five_rows);
+                  col, tile, tile, prefer_five_rows, qkvz_codec, decoded,
+                  codec_block_k, paired_gemv);
       if (col < channels) {
         const size_t vl = channels - col < tile ? channels - col : tile;
+        if (paired) {
+          for (long seq = 0; seq < requests; ++seq) {
+            rvv_gdn_conv_decode_pair_tile_bf16(
+                projected + seq * projected_dim + col, conv_weight + 4 * col,
+                conv_cache + slots[seq] * conv_slot_stride + col * channel_stride,
+                checkpoint->conv + seq * checkpoint->conv_stride + col * channel_stride,
+                requests * projected_dim, channel_stride, time_stride, vl);
+          }
+          continue;
+        }
 #if defined(RVV_TARGET_EVB2)
         // V156 reduced B64 projection and convolution from ~2.73 to
         // ~2.45 ms per layer. Reuse the four taps across request rows.
@@ -116,7 +222,7 @@ static int gdn_layer_bf16(
       }
     }
 #pragma omp for collapse(2) schedule(static)
-    for (long seq = 0; seq < batch; ++seq) {
+    for (long seq = 0; seq < requests; ++seq) {
       for (long head = 0; head < value_heads; ++head) {
         // V270 measured ~62 ms across 30 layers at B64 for recurrence
         // and gating. Blocking FP32 state by value tile keeps both
@@ -127,34 +233,39 @@ static int gdn_layer_bf16(
         const __bf16* z = row + channels + head * width;
         const __bf16* ba_row = ba + seq * ba_dim;
         float* state = state_cache + slots[seq] * state_slot_stride;
-        float norm_gate[width];
         __bf16 core[width];
-        rvv_gdn_decode_head_bf16(
-            q_src, q_src + key_dim, value, ba_row[value_heads + head],
-            ba_row[head], a_log[head], dt_bias[head], state + head * width * width,
-            core, width, tile, scale, blocked_state);
-        // Z is BF16, and RMSNormGated applies SiLU in FP32.
-        for (long i = 0; i < width; i += tile) {
-          const size_t vl = width - i < tile ? width - i : tile;
-          const vbfloat16m2_t values = __riscv_vle16_v_bf16m2(z + i, vl);
-          const vuint16m2_t bits = __riscv_vreinterpret_v_bf16m2_u16m2(values);
-          const vuint32m4_t indexes =
-              __riscv_vwmulu_vx_u32m4(bits, sizeof(*silu), vl);
-          const vfloat32m4_t activated =
-              __riscv_vluxei32_v_f32m4(silu, indexes, vl);
-          // Keep the groups disjoint. The overlapping gather faulted on EVB2.
-          __asm__ volatile("" : : "vr"(indexes), "vr"(activated));
-          __riscv_vse32_v_f32m4(norm_gate + i, activated, vl);
+        const long head_offset = head * width * width;
+        if (paired) {
+          const long second = seq + requests;
+          const __bf16* q1 = q_src + requests * projected_dim;
+          const __bf16* ba1 = ba + second * ba_dim;
+          __bf16 core1[width];
+          rvv_gdn_decode_pair_head_bf16(
+              q_src, q_src + key_dim, value, q1, q1 + key_dim,
+              value + requests * projected_dim, ba_row[value_heads + head],
+              ba_row[head], ba1[value_heads + head], ba1[head], a_log[head],
+              dt_bias[head], state + head_offset,
+              checkpoint->state + seq * checkpoint->state_stride + head_offset,
+              core, core1, scale, blocked_state);
+          rvv_gdn_rms_norm_silu_head_bf16(
+              core1, z + requests * projected_dim, norm_weight, silu,
+              normalized + second * value_dim + head * width, width, epsilon,
+              fp32_norm, tile);
+        } else {
+          rvv_gdn_decode_head_bf16(
+              q_src, q_src + key_dim, value, ba_row[value_heads + head],
+              ba_row[head], a_log[head], dt_bias[head], state + head_offset,
+              core, width, tile, scale, blocked_state);
         }
-        rvv_rms_norm_gated_bf16(
-            core, norm_gate, norm_weight,
-            normalized + seq * value_dim + head * width, 1, width, epsilon,
-            fp32_norm);
+        rvv_gdn_rms_norm_silu_head_bf16(
+            core, z, norm_weight, silu,
+            normalized + seq * value_dim + head * width, width, epsilon,
+            fp32_norm, tile);
       }
     }
     long balanced_cols = hidden;
 #if defined(RVV_TARGET_EVB2)
-    if (batch >= 16 && tile == 16 && hidden == 2048 && value_dim == 4096) {
+    if (!paired && batch >= 16 && tile == 16 && hidden == 2048 && value_dim == 4096) {
       const long team_cols = omp_get_num_threads() * tile;
       balanced_cols = hidden / team_cols * team_cols;
     }
@@ -162,7 +273,8 @@ static int gdn_layer_bf16(
 #pragma omp for schedule(static) nowait
     for (long col = 0; col < balanced_cols; col += linear_step) {
       linear_tile(normalized, out_weight, output, batch, value_dim, hidden,
-                  col, linear_step, tile, prefer_five_rows);
+                  col, linear_step, tile, prefer_five_rows, out_codec, decoded,
+                  codec_block_k, paired_gemv);
     }
 #if defined(RVV_TARGET_EVB2)
     if (balanced_cols < hidden) {
@@ -185,6 +297,55 @@ static int gdn_layer_bf16(
   return 1;
 }
 
+// Each row is one decode token at a distinct state slot.
+int rvv_gdn_decode_layer_bf16(
+    const __bf16* x, const __bf16* qkvz_weight, const __bf16* ba_weight,
+    const __bf16* conv_weight, const float* a_log, const __bf16* dt_bias,
+    const void* norm_weight, const __bf16* out_weight, const float* silu,
+    __bf16* conv_cache, float* state_cache, const int32_t* slots, __bf16* output,
+    long hidden, long heads, long value_heads, long width, long slot_count,
+    long conv_slot_stride, long channel_stride, long time_stride,
+    long state_slot_stride, long fp32_norm, long batch, float epsilon,
+    const rvv_gdn_projection_codec* projections) {
+  return gdn_decode_layer(
+      x, qkvz_weight, ba_weight, conv_weight, a_log, dt_bias, norm_weight,
+      out_weight, silu, conv_cache, state_cache, slots, output, hidden, heads,
+      value_heads, width, slot_count, conv_slot_stride, channel_stride,
+      time_stride, state_slot_stride, fp32_norm, batch, epsilon, projections,
+      NULL);
+}
+
+#if defined(RVV_TARGET_EVB2) && defined(__riscv_zvbb)
+int rvv_gdn_decode_pair_bf16(
+    const __bf16* x, const __bf16* qkvz_weight, const __bf16* ba_weight,
+    const __bf16* conv_weight, const float* a_log, const __bf16* dt_bias,
+    const void* norm_weight, const __bf16* out_weight, const float* silu,
+    __bf16* conv_cache, float* state_cache, const int32_t* slots, __bf16* output,
+    long hidden, long heads, long value_heads, long width, long slot_count,
+    long conv_slot_stride, long channel_stride, long time_stride,
+    long state_slot_stride, long fp32_norm, long requests, float epsilon,
+    const rvv_gdn_projection_codec* projections,
+    const RvvGdnDecodeCheckpoint* checkpoint) {
+  const bool conv_layout = (channel_stride == 1 && time_stride == 8192) ||
+                           (channel_stride == 3 && time_stride == 1);
+  if (requests < 1 || requests > 8 || hidden != 2048 || heads != 16 ||
+      value_heads != 32 || width != 128 || __riscv_vsetvlmax_e16m2() != 16 ||
+      !conv_layout || conv_slot_stride < 3 * 8192 ||
+      state_slot_stride < 32 * 128 * 128 ||
+      checkpoint == NULL || checkpoint->conv == NULL || checkpoint->state == NULL ||
+      checkpoint->conv_stride < 3 * 8192 ||
+      checkpoint->state_stride < 32 * 128 * 128) {
+    return 0;
+  }
+  return gdn_decode_layer(
+      x, qkvz_weight, ba_weight, conv_weight, a_log, dt_bias, norm_weight,
+      out_weight, silu, conv_cache, state_cache, slots, output, hidden, heads,
+      value_heads, width, slot_count, conv_slot_stride, channel_stride,
+      time_stride, state_slot_stride, fp32_norm, 2 * requests, epsilon,
+      projections, checkpoint);
+}
+#endif
+
 int rvv_gdn_layer_bf16(
     const __bf16* x, const __bf16* qkvz_weight, const __bf16* ba_weight,
     const __bf16* conv_weight, const float* a_log, const __bf16* dt_bias,
@@ -193,11 +354,11 @@ int rvv_gdn_layer_bf16(
     long hidden, long heads, long value_heads, long width, long slot_count,
     long conv_slot_stride, long channel_stride, long time_stride,
     long state_slot_stride, long fp32_norm, float epsilon) {
-  return gdn_layer_bf16(
+  return rvv_gdn_decode_layer_bf16(
       x, qkvz_weight, ba_weight, conv_weight, a_log, dt_bias, norm_weight,
       out_weight, silu, conv_cache, state_cache, slots, output, hidden, heads,
       value_heads, width, slot_count, conv_slot_stride, channel_stride,
-      time_stride, state_slot_stride, fp32_norm, 1, epsilon);
+      time_stride, state_slot_stride, fp32_norm, 1, epsilon, NULL);
 }
 
 int rvv_gdn_batch_bf16(
@@ -208,15 +369,10 @@ int rvv_gdn_batch_bf16(
     long hidden, long heads, long value_heads, long width, long slot_count,
     long conv_slot_stride, long channel_stride, long time_stride,
     long state_slot_stride, long fp32_norm, long batch, float epsilon) {
-  if (batch < 2 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
-  // Bound the projected tensor size for EVB2's wider decode batches.
-  if (batch > RVV_DECODE_STACK_ROWS &&
-      (hidden != 2048 || heads != 16 || value_heads != 32 || width != 128)) {
-    return 0;
-  }
-  return gdn_layer_bf16(
+  if (batch < 2) return 0;
+  return rvv_gdn_decode_layer_bf16(
       x, qkvz_weight, ba_weight, conv_weight, a_log, dt_bias, norm_weight,
       out_weight, silu, conv_cache, state_cache, slots, output, hidden, heads,
       value_heads, width, slot_count, conv_slot_stride, channel_stride,
-      time_stride, state_slot_stride, fp32_norm, batch, epsilon);
+      time_stride, state_slot_stride, fp32_norm, batch, epsilon, NULL);
 }

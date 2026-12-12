@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import make_request
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -154,7 +155,7 @@ def _split(
         mamba_partial_cache_hit=partial_hit,
         mamba_shared_prefix_checkpoint=False,
         hash_block_size=ATTN_BLOCK_SIZE,
-        mamba_has_prefill_checkpoint_blocks=(num_prefill_checkpoint_blocks > 0),
+        mamba_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
         mamba_prefill_checkpoint_alignment=(
             16 if num_prefill_checkpoint_blocks > 0 else None
         ),
@@ -185,6 +186,36 @@ def test_internal_checkpoint_split(
             num_prefill_checkpoint_blocks=1,
         )
         == expected
+    )
+
+
+def test_dual_checkpoint_merge_requires_full_text_prefill() -> None:
+    block_size = MAMBA_BLOCK_SIZE
+    tokens = list(range(4 * block_size + 1))
+    init_none_hash(sha256)
+    text = make_request("text", tokens, ATTN_BLOCK_SIZE, sha256)
+    multimodal = make_request(
+        "multimodal",
+        tokens,
+        ATTN_BLOCK_SIZE,
+        sha256,
+        mm_positions=[PlaceholderRange(offset=2 * block_size + 1, length=1)],
+    )
+    for request in (text, multimodal):
+        request.num_computed_tokens = block_size
+        request.shared_prefix_boundary = 2 * block_size
+
+    fresh = len(tokens) - block_size
+    assert (
+        _split(text, fresh, use_eagle=False, num_prefill_checkpoint_blocks=2) == fresh
+    )
+    assert (
+        _split(text, fresh - 1, use_eagle=False, num_prefill_checkpoint_blocks=2)
+        == block_size
+    )
+    assert (
+        _split(multimodal, fresh, use_eagle=False, num_prefill_checkpoint_blocks=2)
+        == block_size
     )
 
 

@@ -48,7 +48,36 @@ inline void qk_tile(const float* __restrict query, const __bf16* __restrict key,
 
 #if __riscv_v_min_vlen == 128
 constexpr int32_t kWideColumns = 16;
+constexpr int32_t kFullKeyLine = 32;
 inline __bf16 exact_bf16(__bf16 value) { return value; }
+
+template <int32_t Rows>
+inline void qk_full_key_line(const __bf16* __restrict query,
+                             const __bf16* __restrict key,
+                             float* __restrict logits, int32_t depth,
+                             int64_t lda, int64_t ldb, int64_t ldc) {
+  static_assert(Rows == 2 || Rows == 3);
+  const auto zero = __riscv_vfmv_v_f_f32m8(0.f, kFullKeyLine);
+  auto first = zero;
+  auto second = zero;
+  auto third = zero;
+  #pragma GCC unroll 2
+  for (int32_t k = 0; k < depth; ++k) {
+    const auto keys = __riscv_vle16_v_bf16m4(key + k * ldb, kFullKeyLine);
+    first = __riscv_vfwmaccbf16_vf_f32m8(first, query[k], keys, kFullKeyLine);
+    second = __riscv_vfwmaccbf16_vf_f32m8(second, query[lda + k], keys,
+                                        kFullKeyLine);
+    if constexpr (Rows == 3) {
+      third = __riscv_vfwmaccbf16_vf_f32m8(third, query[2 * lda + k], keys,
+                                         kFullKeyLine);
+    }
+  }
+  __riscv_vse32_v_f32m8(logits, first, kFullKeyLine);
+  __riscv_vse32_v_f32m8(logits + ldc, second, kFullKeyLine);
+  if constexpr (Rows == 3) {
+    __riscv_vse32_v_f32m8(logits + 2 * ldc, third, kFullKeyLine);
+  }
+}
 
 template <int32_t Rows, typename Query>
 inline void qk_wide_tile(const Query* __restrict query,
@@ -177,6 +206,173 @@ extern "C" void cpu_attn_rvv_bf16_pv16(const float* probability,
 #if __riscv_v_min_vlen == 128
 namespace {
 
+__attribute__((always_inline)) inline void accumulate_pv_tiled_four_heads(
+    const float* probability, const __bf16* value, vfloat32m4_t& a0,
+    vfloat32m4_t& a1, vfloat32m4_t& a2, vfloat32m4_t& a3) {
+  int positions = 32 / 4;
+  const __bf16* next;
+
+  // Four FP32 accumulators and four widened V rows fill the vector register
+  // file. Keep one vtype for each set of four FMAs in KV order.
+  asm volatile(
+      "1:\n"
+      "vl2re16.v v18, (%[value])\n"
+      "addi %[next], %[value], 256\n"
+      "vl2re16.v v22, (%[next])\n"
+      "addi %[next], %[value], 512\n"
+      "vl2re16.v v26, (%[next])\n"
+      "addi %[next], %[value], 768\n"
+      "vl2re16.v v30, (%[next])\n"
+      "vsetivli zero, 16, e16,m2,ta,ma\n"
+      "vfwcvtbf16.f.f.v v16, v18\n"
+      "vfwcvtbf16.f.f.v v20, v22\n"
+      "vfwcvtbf16.f.f.v v24, v26\n"
+      "vfwcvtbf16.f.f.v v28, v30\n"
+      "vsetivli zero, 16, e32,m4,ta,ma\n"
+      "flw ft0, 0(%[prob])\nflw ft1, 128(%[prob])\n"
+      "flw ft2, 256(%[prob])\nflw ft3, 384(%[prob])\n"
+      "vfmacc.vf %[a0], ft0, v16\nvfmacc.vf %[a1], ft1, v16\n"
+      "vfmacc.vf %[a2], ft2, v16\nvfmacc.vf %[a3], ft3, v16\n"
+      "flw ft0, 4(%[prob])\nflw ft1, 132(%[prob])\n"
+      "flw ft2, 260(%[prob])\nflw ft3, 388(%[prob])\n"
+      "vfmacc.vf %[a0], ft0, v20\nvfmacc.vf %[a1], ft1, v20\n"
+      "vfmacc.vf %[a2], ft2, v20\nvfmacc.vf %[a3], ft3, v20\n"
+      "flw ft0, 8(%[prob])\nflw ft1, 136(%[prob])\n"
+      "flw ft2, 264(%[prob])\nflw ft3, 392(%[prob])\n"
+      "vfmacc.vf %[a0], ft0, v24\nvfmacc.vf %[a1], ft1, v24\n"
+      "vfmacc.vf %[a2], ft2, v24\nvfmacc.vf %[a3], ft3, v24\n"
+      "flw ft0, 12(%[prob])\nflw ft1, 140(%[prob])\n"
+      "flw ft2, 268(%[prob])\nflw ft3, 396(%[prob])\n"
+      "vfmacc.vf %[a0], ft0, v28\nvfmacc.vf %[a1], ft1, v28\n"
+      "vfmacc.vf %[a2], ft2, v28\nvfmacc.vf %[a3], ft3, v28\n"
+      "addi %[prob], %[prob], 16\n"
+      "add %[value], %[value], %[step]\n"
+      "addi %[positions], %[positions], -1\nbnez %[positions], 1b\n"
+      : [a0] "+&vr"(a0), [a1] "+&vr"(a1), [a2] "+&vr"(a2), [a3] "+&vr"(a3),
+        [value] "+&r"(value), [prob] "+&r"(probability),
+        [positions] "+&r"(positions), [next] "=&r"(next)
+      : [step] "r"(4 * 128 * sizeof(__bf16))
+      : "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+        "v26", "v27", "v28", "v29", "v30", "v31", "ft0", "ft1", "ft2",
+        "ft3", "vl", "vtype", "memory");
+}
+
+void pv_tiled_four_heads(const float* probability, const __bf16* value,
+                         float* output, int64_t ldc, bool accumulate) {
+  constexpr size_t cols = 16;
+  const auto zero = __riscv_vfmv_v_f_f32m4(0.f, cols);
+  auto a0 = accumulate ? __riscv_vle32_v_f32m4(output, cols) : zero;
+  auto a1 = accumulate ? __riscv_vle32_v_f32m4(output + ldc, cols) : zero;
+  auto a2 = accumulate ? __riscv_vle32_v_f32m4(output + 2 * ldc, cols) : zero;
+  auto a3 = accumulate ? __riscv_vle32_v_f32m4(output + 3 * ldc, cols) : zero;
+  accumulate_pv_tiled_four_heads(probability, value, a0, a1, a2, a3);
+  __riscv_vse32_v_f32m4(output, a0, cols);
+  __riscv_vse32_v_f32m4(output + ldc, a1, cols);
+  __riscv_vse32_v_f32m4(output + 2 * ldc, a2, cols);
+  __riscv_vse32_v_f32m4(output + 3 * ldc, a3, cols);
+}
+
+}  // namespace
+
+extern "C" void cpu_attn_rvv_bf16_pv8_tiled(const float* probability,
+                                            const void* value_cache, float* output,
+                                            int64_t ldc, bool accumulate) {
+  const auto* value = static_cast<const __bf16*>(value_cache);
+  for (int row = 0; row < 8; row += 4) {
+    for (int col = 0; col < 32; col += 16) {
+      pv_tiled_four_heads(probability + row * 32, value + col,
+                           output + row * ldc + col, ldc, accumulate);
+    }
+  }
+}
+
+namespace {
+
+template <int heads, typename RescaleMask>
+void pv_tiled_pair(
+    const float (*probability)[heads * 32], const void* const* value,
+    const float (*rescale)[heads], const RescaleMask* rescale_mask, float* output,
+    bool accumulate) {
+  constexpr int cols = 16;
+  constexpr int head_dim = 256;
+  constexpr int positions = 32;
+  constexpr int tiled_width = 128;
+  for (int head = 0; head < heads; head += 4) {
+    for (int col = 0; col < head_dim; col += cols) {
+      float* dst = output + head * head_dim + col;
+      const auto zero = __riscv_vfmv_v_f_f32m4(0.f, cols);
+      auto a0 = accumulate ? __riscv_vle32_v_f32m4(dst, cols) : zero;
+      auto a1 = accumulate ? __riscv_vle32_v_f32m4(dst + head_dim, cols) : zero;
+      auto a2 =
+          accumulate ? __riscv_vle32_v_f32m4(dst + 2 * head_dim, cols) : zero;
+      auto a3 =
+          accumulate ? __riscv_vle32_v_f32m4(dst + 3 * head_dim, cols) : zero;
+      const int offset =
+          col / tiled_width * tiled_width * positions + col % tiled_width;
+      for (int tile = 0; tile < 2; ++tile) {
+        const uint8_t mask = (rescale_mask[tile] >> head) & 15;
+        if (mask != 0) {
+          const float* scale = rescale[tile] + head;
+          if (mask & 1) a0 = __riscv_vfmul_vf_f32m4(a0, scale[0], cols);
+          if (mask & 2) a1 = __riscv_vfmul_vf_f32m4(a1, scale[1], cols);
+          if (mask & 4) a2 = __riscv_vfmul_vf_f32m4(a2, scale[2], cols);
+          if (mask & 8) a3 = __riscv_vfmul_vf_f32m4(a3, scale[3], cols);
+        }
+        accumulate_pv_tiled_four_heads(
+            probability[tile] + head * positions,
+            static_cast<const __bf16*>(value[tile]) + offset, a0, a1, a2, a3);
+      }
+      __riscv_vse32_v_f32m4(dst, a0, cols);
+      __riscv_vse32_v_f32m4(dst + head_dim, a1, cols);
+      __riscv_vse32_v_f32m4(dst + 2 * head_dim, a2, cols);
+      __riscv_vse32_v_f32m4(dst + 3 * head_dim, a3, cols);
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" void cpu_attn_rvv_bf16_pv8_tiled_pair(
+    const float (*probability)[8 * 32], const void* const* value,
+    const float (*rescale)[8], const uint8_t* rescale_mask, float* output,
+    bool accumulate) {
+  pv_tiled_pair<8>(probability, value, rescale, rescale_mask, output, accumulate);
+}
+
+extern "C" void cpu_attn_rvv_bf16_pv16_tiled_pair(
+    const float (*probability)[16 * 32], const void* const* value,
+    const float (*rescale)[16], const uint16_t* rescale_mask, float* output,
+    bool accumulate) {
+  pv_tiled_pair<16>(probability, value, rescale, rescale_mask, output, accumulate);
+}
+
+extern "C" void cpu_attn_rvv_bf16_pv2(const float* __restrict probability,
+                                      const void* __restrict value_cache,
+                                      float* __restrict output, int32_t depth,
+                                      int64_t lda, int64_t ldb, int64_t ldc,
+                                      bool accumulate) {
+  constexpr size_t cols = 32;
+  const auto* value = static_cast<const __bf16*>(value_cache);
+  auto first = accumulate ? __riscv_vle32_v_f32m8(output, cols)
+                          : __riscv_vfmv_v_f_f32m8(0.f, cols);
+  auto second = accumulate ? __riscv_vle32_v_f32m8(output + ldc, cols) : first;
+
+  // One widening load supplies all 32 output columns of both query heads.
+  // Each lane still accumulates FP32 probabilities in KV token order.
+  #pragma GCC unroll 4
+  for (int32_t k = 0; k < depth; ++k) {
+    const auto raw = __riscv_vle16_v_bf16m4(value + k * ldb, cols);
+    const auto values = __riscv_vfwcvtbf16_f_f_v_f32m8(raw, cols);
+    first = __riscv_vfmacc_vf_f32m8(first, probability[k], values, cols);
+    second =
+        __riscv_vfmacc_vf_f32m8(second, probability[lda + k], values, cols);
+  }
+  __riscv_vse32_v_f32m8(output, first, cols);
+  __riscv_vse32_v_f32m8(output + ldc, second, cols);
+}
+
+namespace {
+
 template <typename Query>
 inline void qk_wide(const Query* query, const __bf16* key, float* out,
                     int32_t rows, int32_t cols, int32_t depth, int64_t lda,
@@ -221,6 +417,19 @@ inline void pack_query(const float* source, __bf16* packed, long elements) {
 }
 
 }  // namespace
+
+extern "C" void cpu_attn_rvv_bf16_qk32_packed(
+    const void* query, const void* key, float* logits, int64_t ldb, int64_t ldc) {
+  constexpr int32_t depth = 256;
+  const auto* packed = static_cast<const __bf16*>(query);
+  const auto* keys = static_cast<const __bf16*>(key);
+  // Three m8 accumulators leave registers for the 32 BF16 key positions.
+  qk_full_key_line<3>(packed, keys, logits, depth, depth, ldb, ldc);
+  qk_full_key_line<3>(packed + 3 * depth, keys, logits + 3 * ldc, depth,
+                       depth, ldb, ldc);
+  qk_full_key_line<2>(packed + 6 * depth, keys, logits + 6 * ldc, depth,
+                       depth, ldb, ldc);
+}
 #endif
 
 extern "C" void cpu_attn_rvv_bf16_qk(const float* query, const void* key_cache,
@@ -232,8 +441,9 @@ extern "C" void cpu_attn_rvv_bf16_qk(const float* query, const void* key_cache,
   // product's FP32 accumulation order. The caller checks exact BF16 inputs.
   if (cols % kWideColumns == 0) {
     const auto* key = static_cast<const __bf16*>(key_cache);
-    if (rows >= 12 && rows <= 16 && depth <= 256 && depth % 16 == 0) {
-      // Larger query tiles amortize packing across the columns.
+    const bool full_key_line = rows == 8 && cols == kFullKeyLine && depth == 256;
+    if (full_key_line ||
+        (rows >= 12 && rows <= 16 && depth <= 256 && depth % 16 == 0)) {
       alignas(64) __bf16 packed[16 * 256];
       if (lda == depth) {
         pack_query(query, packed, (int64_t)rows * depth);
@@ -242,7 +452,11 @@ extern "C" void cpu_attn_rvv_bf16_qk(const float* query, const void* key_cache,
           pack_query(query + row * lda, packed + row * depth, depth);
         }
       }
-      qk_wide(packed, key, logits, rows, cols, depth, depth, ldb, ldc);
+      if (full_key_line) {
+        cpu_attn_rvv_bf16_qk32_packed(packed, key, logits, ldb, ldc);
+      } else {
+        qk_wide(packed, key, logits, rows, cols, depth, depth, ldb, ldc);
+      }
     } else {
       qk_wide(query, key, logits, rows, cols, depth, lda, ldb, ldc);
     }

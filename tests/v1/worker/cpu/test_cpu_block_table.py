@@ -157,6 +157,37 @@ def test_dummy_request_slot_mapping_is_pad() -> None:
     assert dummy[0].tolist() == [PAD_SLOT_ID] * 3
 
 
+def test_cached_decode_rows_follow_block_and_request_changes() -> None:
+    block_tables = CPUBlockTables(
+        block_sizes=[16],
+        max_num_reqs=2,
+        max_num_batched_tokens=8,
+        max_num_blocks_per_group=[4],
+        device=torch.device("cpu"),
+    )
+    block_tables.append_block_ids(0, ([7, 8],), overwrite=True)
+    block_tables.append_block_ids(1, ([9],), overwrite=True)
+
+    def gather(*indices: int) -> tuple[torch.Tensor, ...]:
+        return block_tables.gather_block_tables(
+            torch.tensor(indices, dtype=torch.int64),
+            num_reqs_padded=2,
+            cache_input_rows=True,
+        )
+
+    rows = gather(0)
+    assert rows[0].tolist() == [[7, 8, 0, 0], [0, 0, 0, 0]]
+    assert gather(0) is rows
+    block_tables.append_block_ids(0, ([10],), overwrite=False)
+    assert gather(0)[0].tolist() == [[7, 8, 10, 0], [0, 0, 0, 0]]
+    assert gather(1, 0)[0].tolist() == [[9, 0, 0, 0], [7, 8, 10, 0]]
+
+    block_tables.append_block_ids(0, ([11],), overwrite=True)
+    assert gather(0)[0].tolist() == [[11, 0, 0, 0], [0, 0, 0, 0]]
+    assert block_tables.get_dummy_block_tables(1)[0].tolist() == [[0, 0, 0, 0]]
+    assert gather(0)[0].tolist() == [[11, 0, 0, 0], [0, 0, 0, 0]]
+
+
 def test_gather_nulls_blocks_below_sliding_window() -> None:
     block_tables = CPUBlockTables(
         block_sizes=[16, 16],
@@ -180,6 +211,7 @@ def test_gather_nulls_blocks_below_sliding_window() -> None:
         idx_mapping,
         num_reqs_padded=3,
         num_computed_tokens=num_computed_tokens,
+        cache_input_rows=True,
     )
 
     assert full[0, :12].tolist() == full_ids[0]
@@ -188,6 +220,15 @@ def test_gather_nulls_blocks_below_sliding_window() -> None:
     assert swa[1, :12].tolist() == [0] * 5 + swa_ids[1][5:]
     assert torch.count_nonzero(swa[2]).item() == 0
     assert block_tables.block_tables[1][0, :12].tolist() == swa_ids[0]
+
+    num_computed_tokens[0] += 16
+    _, swa = block_tables.gather_block_tables(
+        idx_mapping,
+        num_reqs_padded=3,
+        num_computed_tokens=num_computed_tokens,
+        cache_input_rows=True,
+    )
+    assert swa[0, :12].tolist() == [0] * 8 + swa_ids[0][8:]
 
     _, swa = block_tables.gather_block_tables(idx_mapping, num_reqs_padded=2)
     assert swa[0, :12].tolist() == swa_ids[0]

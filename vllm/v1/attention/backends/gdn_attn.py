@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Literal
 
+import numpy as np
 import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
@@ -326,6 +327,53 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             ),
         )
 
+    def _build_cpu_decode_metadata(
+        self, m: CommonAttentionMetadata
+    ) -> GDNAttentionMetadata | None:
+        num_reqs = m.num_reqs
+        query_offsets = m.query_start_loc
+        block_table = m.block_table_tensor
+        seq_lens = m.seq_lens
+        if (
+            num_reqs == 0
+            or m.num_actual_tokens != num_reqs
+            or m.seq_lens_cpu_upper_bound is None
+            or query_offsets is not m.query_start_loc_cpu
+            or query_offsets.device.type != "cpu"
+            or query_offsets.shape != (num_reqs + 1,)
+            or block_table.device.type != "cpu"
+            or block_table.dtype != torch.int32
+            or block_table.ndim != 2
+            or block_table.shape[0] != num_reqs
+            or seq_lens.device.type != "cpu"
+            or seq_lens.dtype != torch.int32
+            or seq_lens.shape != (num_reqs,)
+        ):
+            return None
+        if m.is_prefilling is not None and (
+            m.is_prefilling.device.type != "cpu" or m.is_prefilling.numpy().any()
+        ):
+            return None
+
+        offsets = query_offsets.numpy()
+        if not ((offsets[1:] - offsets[:-1]) == 1).all():
+            return None
+        columns = np.maximum((seq_lens.numpy() - 1) // self.kv_cache_spec.block_size, 0)
+        if columns.max() >= block_table.shape[1]:
+            return None
+        state_indices = block_table.numpy()[np.arange(num_reqs), columns]
+        return GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=num_reqs,
+            num_decode_tokens=num_reqs,
+            num_spec_decodes=0,
+            num_spec_decode_tokens=0,
+            num_actual_tokens=num_reqs,
+            non_spec_query_start_loc=query_offsets,
+            non_spec_state_indices_tensor=torch.from_numpy(state_indices),
+        )
+
     def build(  # type: ignore[override]
         self,
         common_prefix_len: int,
@@ -343,6 +391,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if aligned_state_indices is not None:
             block_table_tensor = aligned_state_indices[: m.num_reqs]
         else:
+            if (
+                self.device.type == "cpu"
+                and type(self) is GDNAttentionMetadataBuilder
+                and m.max_query_len == 1
+                and not self.use_spec_decode
+                and not self.use_full_cuda_graph
+                and self.vllm_config.cache_config.mamba_cache_mode == "align"
+                and self.kv_cache_spec.num_speculative_blocks == 0
+            ):
+                decode_metadata = self._build_cpu_decode_metadata(m)
+                if decode_metadata is not None:
+                    return decode_metadata
             block_table_tensor = mamba_get_block_table_tensor(
                 m.block_table_tensor,
                 m.seq_lens,

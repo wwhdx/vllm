@@ -185,7 +185,7 @@ class KVCacheCoordinator(ABC):
 
         # A positive retention interval must be a multiple of the base hit granularity
         # (``scheduler_block_size``) to land on real cache-hit boundaries.
-        # 0 = keep only the latest replay boundary; None = dense;
+        # Zero keeps only reusable prompt boundaries. None keeps all checkpoints.
         self.retention_interval = kv_cache_config.prefix_cache_retention_interval
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
@@ -202,6 +202,7 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        mamba_junction: int = 0,
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -228,12 +229,16 @@ class KVCacheCoordinator(ABC):
                 retention Mamba reserves a prefill checkpoint only on the chunk
                 reaching it; under dense retention every chunk publishes a
                 state, so it is ignored (0).
+            mamba_junction: Token boundary to retain inside the final prefill
+                chunk when a Mamba backend can export both checkpoints.
 
         Returns:
             The number of blocks to allocate.
 
         """
         num_blocks_to_allocate = 0
+        if num_tokens_main_model != prefill_end:
+            mamba_junction = 0
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
@@ -250,6 +255,11 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                 )
             else:
+                extra = (
+                    {"mamba_junction": mamba_junction}
+                    if mamba_junction and isinstance(manager, MambaManager)
+                    else {}
+                )
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
@@ -259,6 +269,7 @@ class KVCacheCoordinator(ABC):
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
+                    **extra,
                 )
         return num_blocks_to_allocate
 
@@ -370,14 +381,31 @@ class KVCacheCoordinator(ABC):
             self.scheduler_block_size,
             use_eagle=bool(self.drop_eagle_group_ids),
         )
+        # A longer prompt can reuse an already materialized aligned Mamba tail.
+        # An identical prompt still replays from the lower boundary for logits.
+        keep_mamba_tail = (
+            num_computed_tokens == request.num_prompt_tokens
+            and num_computed_tokens > 0
+            and num_computed_tokens % self.scheduler_block_size == 0
+            and self.retention_interval is not None
+            and not self.eagle_group_ids
+            and self.num_reprefillable_tokens == 0
+        )
         for group_id, manager in enumerate(self.single_type_managers):
             if not manager.enable_caching:
                 continue
+            group_boundaries = boundaries
+            if (
+                keep_mamba_tail
+                and isinstance(manager, MambaManager)
+                and manager.num_speculative_blocks == 0
+            ):
+                group_boundaries = (*boundaries, num_computed_tokens)
             manager.cache_blocks(
                 request,
                 self.get_num_cacheable_tokens(num_computed_tokens, group_id),
                 retention_interval=self.retention_interval,
-                replay_boundaries=boundaries,
+                replay_boundaries=group_boundaries,
             )
 
     def emit_cached_block_events(

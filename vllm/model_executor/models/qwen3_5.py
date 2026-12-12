@@ -24,7 +24,7 @@
 # limitations under the License.
 """Inference-only Qwen3.5 Series compatible with HuggingFace weights."""
 
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
 from typing import ClassVar
 
 import torch
@@ -595,6 +595,37 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
         )
 
         return hidden_states
+
+    def supports_layered_prefill(self) -> bool:
+        model = self.language_model.model
+        return (
+            model.start_layer == 0
+            and model.end_layer == len(model.layers)
+            and not model.use_sequence_parallel
+            and not model.aux_hidden_state_layers
+        )
+
+    def iter_prefill_layers(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+    ) -> Generator[str, None, torch.Tensor]:
+        """Yield each upcoming layer type and return the normalized output."""
+        model = self.language_model.model
+        if inputs_embeds is None:
+            assert input_ids is not None
+            hidden = model.embed_input_ids(input_ids)
+        else:
+            hidden = inputs_embeds.clone()
+        residual = None
+        for layer in model.layers:
+            yield layer.layer_type
+            hidden, residual = layer(
+                positions=positions, hidden_states=hidden, residual=residual
+            )
+        hidden, _ = model.norm(hidden, residual)
+        return hidden
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.language_model.compute_logits_local(hidden_states)

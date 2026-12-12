@@ -31,7 +31,7 @@ static inline void gdn_conv_tile(
     const __bf16* x, const __bf16* weight, __bf16* history, void* out,
     long start, long end, long channels, long input_stride, long col,
     long channel_stride, long time_stride, size_t vl, bool has_initial_state,
-    enum conv_output output, const uint16_t* silu_table) {
+    enum conv_output output, const uint16_t* silu_table, __bf16* first_history) {
   const long stride_bytes = channel_stride * (long)sizeof(__bf16);
   const __bf16* w = weight + 4 * col;
   const long weight_stride = 4 * (long)sizeof(*weight);
@@ -83,6 +83,11 @@ static inline void gdn_conv_tile(
     s0 = s1;
     s1 = s2;
     s2 = next;
+    if (first_history != NULL && token == start) {
+      __riscv_vsse16_v_bf16m2(first_history, stride_bytes, s0, vl);
+      __riscv_vsse16_v_bf16m2(first_history + time_stride, stride_bytes, s1, vl);
+      __riscv_vsse16_v_bf16m2(first_history + 2 * time_stride, stride_bytes, s2, vl);
+    }
   }
   __riscv_vsse16_v_bf16m2(history, stride_bytes, s0, vl);
   __riscv_vsse16_v_bf16m2(history + time_stride, stride_bytes, s1, vl);
@@ -93,7 +98,16 @@ void rvv_gdn_conv_decode_tile_bf16(
     const __bf16* x, const __bf16* weight, __bf16* history, __bf16* out,
     long channel_stride, long time_stride, size_t vl) {
   gdn_conv_tile(x, weight, history, out, 0, 1, vl, vl, 0, channel_stride,
-                time_stride, vl, true, CONV_FP32_SILU, NULL);
+                time_stride, vl, true, CONV_FP32_SILU, NULL, NULL);
+}
+
+void rvv_gdn_conv_decode_pair_tile_bf16(
+    __bf16* projected, const __bf16* weight, __bf16* history,
+    __bf16* first_history, long position_stride, long channel_stride,
+    long time_stride, size_t vl) {
+  gdn_conv_tile(projected, weight, history, projected, 0, 2, position_stride,
+                position_stride, 0, channel_stride, time_stride, vl, true,
+                CONV_FP32_SILU, NULL, first_history);
 }
 
 // Each projected row owns a distinct history slot. Keep the taps live
@@ -190,7 +204,7 @@ static void gdn_conv(const __bf16* x, const __bf16* weight, __bf16* state,
       const bool initial = has_initial_state ? has_initial_state[seq] : !offsets;
       gdn_conv_tile(x, weight, history, out, start, end, channels, input_stride, col,
                     channel_stride, time_stride, vl, initial, output,
-                    silu_table);
+                    silu_table, NULL);
     }
   }
 }

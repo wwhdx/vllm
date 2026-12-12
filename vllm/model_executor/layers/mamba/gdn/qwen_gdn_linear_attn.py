@@ -907,7 +907,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # stride a multiple of the grid, which bounds the states emitted.
         return replace(
             spec,
-            num_prefill_checkpoint_blocks=1,
+            num_prefill_checkpoint_blocks=(
+                getattr(self, "_prefill_checkpoint_blocks", 1)
+                if spec.block_size == vllm_config.cache_config.block_size
+                else 1
+            ),
             prefill_checkpoint_alignment=get_mamba_prefill_checkpoint_grid(vllm_config),
         )
 
@@ -1481,6 +1485,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def forward_cpu(
         self,
         hidden_states: torch.Tensor,
+        *,
+        core_attn_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert not hasattr(self, "in_proj_qkv"), "lora isn't supported on CPU."
 
@@ -1504,12 +1510,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
 
-        num_tokens = hidden_states.size(0)
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        if core_attn_out is None:
+            num_tokens = hidden_states.size(0)
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
 
         torch.ops.vllm.cpu_gdn_attention_core(
             mixed_qkv,

@@ -38,6 +38,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     get_mamba_prefill_checkpoint_position,
+    get_mamba_prefill_junction_column,
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
@@ -1465,6 +1466,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # checkpoint position and reserved block index for the current
             # allocation.
             self._checkpoints: dict[str, tuple[int, int]] = {}
+            self._junction_checkpoint_cols: dict[str, int] = {}
             # Requests that registered their own last-prompt-boundary partial
             # tail (producers). A later CoW hands its private copy to the
             # connector; a request that finishes first hands off this table
@@ -1704,6 +1706,7 @@ class MambaManager(SingleTypeKVCacheManager):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        mamba_junction: int = 0,
     ) -> int:
         assert isinstance(self.kv_cache_spec, MambaSpec)
         if (
@@ -1777,8 +1780,23 @@ class MambaManager(SingleTypeKVCacheManager):
                 prefill_end,
             ):
                 checkpoint_position = 0
-            checkpoint_block = int(checkpoint_position > 0)
+            junction_col = -1
+            if (
+                checkpoint_position > 0
+                and mamba_junction
+                and self.kv_cache_spec.num_prefill_checkpoint_blocks > 1
+                and not self.num_speculative_blocks
+                and not has_partial_hit
+            ):
+                junction_col = get_mamba_prefill_junction_column(
+                    total_computed_tokens, num_tokens, mamba_junction, self.block_size
+                )
+            checkpoint_blocks = int(checkpoint_position > 0) + int(junction_col >= 0)
             if not apply_admission_cap:
+                if junction_col >= 0:
+                    self._junction_checkpoint_cols[request_id] = junction_col
+                else:
+                    self._junction_checkpoint_cols.pop(request_id, None)
                 if checkpoint_position > 0:
                     checkpoint_idx = cdiv(num_tokens, self.block_size) - 2
                     self._checkpoints[request_id] = (
@@ -1789,7 +1807,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     self._checkpoints.pop(request_id, None)
             if num_new_blocks > 0:
                 blocks_allocated = request_id in self._allocated_block_reqs
-                physical_block_cap = 1 + int(has_partial_hit) + checkpoint_block
+                physical_block_cap = 1 + int(has_partial_hit) + checkpoint_blocks
                 if not blocks_allocated:
                     physical_block_cap += self.num_speculative_blocks
                 num_new_blocks = min(num_new_blocks, physical_block_cap)
@@ -1825,6 +1843,8 @@ class MambaManager(SingleTypeKVCacheManager):
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
             checkpoint_block = int(request_id in self._checkpoints)
+            junction_col = self._junction_checkpoint_cols.pop(request_id, -1)
+            junction_block = int(junction_col >= 0)
             partial_hit = self._partial_hit_reqs.get(request_id)
             has_partial_hit = partial_hit is not None
             # `num_required_blocks` might be less than `len(req_blocks)` if blocks are
@@ -1875,13 +1895,21 @@ class MambaManager(SingleTypeKVCacheManager):
                         else:
                             break
                 num_new_blocks = max(num_required_blocks - len(req_blocks), 0)
+                num_new_blocks += junction_block
                 if has_partial_hit:
                     num_new_blocks = max(num_new_blocks, 0) + 1
-                max_new_blocks = 1 + int(has_partial_hit) + checkpoint_block
+                max_new_blocks = (
+                    1 + int(has_partial_hit) + checkpoint_block + junction_block
+                )
                 if not blocks_allocated:
                     max_new_blocks += self.num_speculative_blocks
                 assert num_new_blocks <= max_new_blocks
                 new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+                if junction_col >= 0:
+                    assert prev_block_len <= junction_col < len(req_blocks)
+                    assert req_blocks[junction_col].is_null
+                    req_blocks[junction_col] = new_blocks[0]
+                    new_blocks = new_blocks[1:]
                 returned_blocks = req_blocks[prev_block_len:]
                 if partial_hit is not None:
                     block_idx, source_block = partial_hit
@@ -1960,6 +1988,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
             self._checkpoints.pop(request_id, None)
+            self._junction_checkpoint_cols.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to

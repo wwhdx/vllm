@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+from collections.abc import Callable
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    MambaStateCopyFuncsByType,
+    get_conv_copy_spec,
+    get_temporal_copy_spec,
+)
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -23,6 +29,8 @@ from vllm.v1.worker.mamba_utils import (
     get_mamba_groups,
     validate_mamba_state_copy_funcs,
 )
+
+MambaStateCopy = tuple[int, int, int]
 
 
 def _get_mamba_spec(kv_cache_group: KVCacheGroupSpec, layer_name: str) -> MambaSpec:
@@ -46,6 +54,7 @@ class MambaHybridModelState(DefaultModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.cache_config = vllm_config.cache_config
         self._align_mode = self.cache_config.mamba_cache_mode == "align"
+        self.copy_state_batch: Callable[[list[MambaStateCopy]], bool] | None = None
         if self._align_mode:
             self._mamba_state_idx = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
@@ -103,24 +112,31 @@ class MambaHybridModelState(DefaultModelState):
             return
 
         mamba_group_ids, mamba_spec = self._get_mamba_group_info(kv_cache_config)
-        req_indices = input_batch.idx_mapping
-        previous_state_indices = self._mamba_state_idx[req_indices]
-        query_lens = input_batch.query_start_loc[1:] - input_batch.query_start_loc[:-1]
-        computed_after = num_computed_tokens[req_indices] + query_lens
-        current_state_indices = (
-            computed_after + mamba_spec.block_size - 1
-        ) // mamba_spec.block_size - 1
-        self._mamba_state_idx[req_indices] = current_state_indices
+        req_indices = input_batch.idx_mapping_np
+        state_indices = self._mamba_state_idx.numpy()
+        previous_state_indices = state_indices[req_indices]
+        # Input preparation already includes this step's tokens in the lengths.
+        computed_after = input_batch.seq_lens.numpy()
+        current_state_indices = (computed_after - 1) // mamba_spec.block_size
+        state_indices[req_indices] = current_state_indices
 
-        crossed_rows = (
+        crossed_rows = np.flatnonzero(
             (previous_state_indices >= 0)
             & (previous_state_indices != current_state_indices)
-        ).nonzero(as_tuple=True)[0]
-        if crossed_rows.numel() == 0:
+        )
+        if crossed_rows.size == 0:
             return
 
         copy_funcs_by_type = self._mamba_state_copy_funcs
         assert copy_funcs_by_type is not None
+        batch_copy = self.copy_state_batch
+        if batch_copy is not None and any(
+            func not in (get_conv_copy_spec, get_temporal_copy_spec)
+            for funcs in copy_funcs_by_type.values()
+            for func in funcs
+        ):
+            batch_copy = None
+        pending: list[MambaStateCopy] = []
         forward_context = self.vllm_config.compilation_config.static_forward_context
         for batch_idx in crossed_rows.tolist():
             src_col = int(previous_state_indices[batch_idx])
@@ -142,8 +158,15 @@ class MambaHybridModelState(DefaultModelState):
                         # This runner rejects speculative decoding, so the
                         # accepted-token offset is always zero (1 - 1).
                         copy_spec = copy_func(state, block_ids, src_col, 1)
-                        ctypes.memmove(
+                        copy = (
                             state[dst_block_id].data_ptr(),
                             copy_spec.start_addr,
                             copy_spec.num_elements * state.element_size(),
                         )
+                        if batch_copy is None:
+                            ctypes.memmove(*copy)
+                        elif copy[0] != copy[1] and copy[2] != 0:
+                            pending.append(copy)
+        if batch_copy is not None and pending and not batch_copy(pending):
+            for copy in pending:
+                ctypes.memmove(*copy)

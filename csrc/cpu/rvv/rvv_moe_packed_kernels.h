@@ -69,7 +69,7 @@ enum packed_moe_dtype {
 static inline __attribute__((always_inline)) void packed_tile_rows(
     const void* input, const void* weight, float* out, const int64_t* rows,
     long count, long row_divisor, long k, long n, long col, long tile,
-    size_t vl, enum packed_moe_dtype dtype, bool permuted) {
+    size_t vl, enum packed_moe_dtype dtype, bool permuted, long output_begin) {
   const bool fp32_input = dtype != PACKED_MOE_BF16;
   const bool fp32_weight = dtype == PACKED_MOE_FP32_TILE;
   const long accumulators = 2 * tile;
@@ -116,6 +116,7 @@ static inline __attribute__((always_inline)) void packed_tile_rows(
         if (count > 2) a2 = __riscv_vfwmaccbf16_vf_f32m4(a2, x[i2 + j], w, vl);
         if (count > 3) a3 = __riscv_vfwmaccbf16_vf_f32m4(a3, x[i3 + j], w, vl);
         if (count > 4) a4 = __riscv_vfwmaccbf16_vf_f32m4(a4, x[i4 + j], w, vl);
+        if (count > 5) a5 = __riscv_vfwmaccbf16_vf_f32m4(a5, x[i5 + j], w, vl);
       }
     }
     store_partial(partial[0], lane, tile, a0, vl);
@@ -128,9 +129,10 @@ static inline __attribute__((always_inline)) void packed_tile_rows(
 
   const vfloat32m1_t reduce_zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
   for (long r = 0; r < count; ++r) {
+    const long output_row = output_begin < 0 ? rows[r] : output_begin + r;
 #if defined(RVV_TARGET_EVB2)
     if (tile == 16 && vector_k == k) {
-      __riscv_vse32_v_f32m4(out + rows[r] * n + col,
+      __riscv_vse32_v_f32m4(out + output_row * n + col,
                             reduce_output_columns(partial[r], vl), vl);
       continue;
     }
@@ -149,8 +151,45 @@ static inline __attribute__((always_inline)) void packed_tile_rows(
                                     : (float)((const __bf16*)weight)[pos];
         sum += x * w;
       }
-      out[rows[r] * n + col + channel] = sum;
+      out[output_row * n + col + channel] = sum;
     }
+  }
+}
+
+static inline void packed_tile_with_output_order(
+    const void* input, const void* weight, float* out, const int64_t* order,
+    long begin, long end, long row_divisor, long k, long n, long col, long tile,
+    size_t vl, enum packed_moe_dtype dtype, bool permuted, bool output_grouped) {
+  if (dtype == PACKED_MOE_FP32_TILE) {
+    for (; end - begin >= 6; begin += 6) {
+      packed_tile_rows(input, weight, out, order + begin, 6, row_divisor, k, n,
+                       col, tile, vl, dtype, permuted, output_grouped ? begin : -1);
+    }
+  }
+  if (permuted) {
+    for (; end - begin >= 5; begin += 5) {
+      packed_tile_rows(input, weight, out, order + begin, 5, row_divisor, k, n,
+                       col, tile, vl, dtype, true, output_grouped ? begin : -1);
+    }
+  }
+  for (; end - begin >= 4; begin += 4) {
+    packed_tile_rows(input, weight, out, order + begin, 4, row_divisor, k, n,
+                     col, tile, vl, dtype, permuted, output_grouped ? begin : -1);
+  }
+  // Keep the row count constant so the tail performs only active FMAs.
+  switch (end - begin) {
+    case 1:
+      packed_tile_rows(input, weight, out, order + begin, 1, row_divisor, k, n,
+                       col, tile, vl, dtype, permuted, output_grouped ? begin : -1);
+      break;
+    case 2:
+      packed_tile_rows(input, weight, out, order + begin, 2, row_divisor, k, n,
+                       col, tile, vl, dtype, permuted, output_grouped ? begin : -1);
+      break;
+    case 3:
+      packed_tile_rows(input, weight, out, order + begin, 3, row_divisor, k, n,
+                       col, tile, vl, dtype, permuted, output_grouped ? begin : -1);
+      break;
   }
 }
 
@@ -159,35 +198,7 @@ static inline void packed_tile(const void* input, const void* weight,
                                long end, long row_divisor, long k, long n,
                                long col, long tile, size_t vl,
                                enum packed_moe_dtype dtype, bool permuted) {
-  if (dtype == PACKED_MOE_FP32_TILE) {
-    for (; end - begin >= 6; begin += 6) {
-      packed_tile_rows(input, weight, out, order + begin, 6, row_divisor, k, n,
-                       col, tile, vl, dtype, permuted);
-    }
-  }
-  if (permuted) {
-    for (; end - begin >= 5; begin += 5) {
-      packed_tile_rows(input, weight, out, order + begin, 5, row_divisor, k, n,
-                       col, tile, vl, dtype, true);
-    }
-  }
-  for (; end - begin >= 4; begin += 4) {
-    packed_tile_rows(input, weight, out, order + begin, 4, row_divisor, k, n,
-                     col, tile, vl, dtype, permuted);
-  }
-  // Keep the row count constant so the tail performs only active FMAs.
-  switch (end - begin) {
-    case 1:
-      packed_tile_rows(input, weight, out, order + begin, 1, row_divisor, k, n,
-                       col, tile, vl, dtype, permuted);
-      break;
-    case 2:
-      packed_tile_rows(input, weight, out, order + begin, 2, row_divisor, k, n,
-                       col, tile, vl, dtype, permuted);
-      break;
-    case 3:
-      packed_tile_rows(input, weight, out, order + begin, 3, row_divisor, k, n,
-                       col, tile, vl, dtype, permuted);
-      break;
-  }
+  packed_tile_with_output_order(input, weight, out, order, begin, end,
+                                row_divisor, k, n, col, tile, vl, dtype,
+                                permuted, false);
 }

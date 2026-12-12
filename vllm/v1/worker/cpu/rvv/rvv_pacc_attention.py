@@ -1,0 +1,420 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import ctypes
+from contextlib import contextmanager
+from dataclasses import dataclass
+from itertools import pairwise
+from math import isqrt
+from typing import TYPE_CHECKING
+
+import torch
+
+from vllm import _cpu_ops as ops
+from vllm import envs
+from vllm.config import get_layers_from_vllm_config
+from vllm.logger import init_logger
+from vllm.model_executor.layers.attention import Attention
+from vllm.v1.attention.backend import AttentionType
+from vllm.v1.attention.backends.cpu_attn import (
+    CPUAttentionBackendImpl,
+    CPUAttentionMetadata,
+)
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+    from .rvv_pacc_backend import PACCLinearBackend
+
+logger = init_logger(__name__)
+
+_QUERY_SCALE = 1.0 / 16.0
+_KV_ALIGNMENT = 32
+_WORK_SHARE_SCALE = 1000
+
+
+class _AttentionRequest(ctypes.Structure):
+    # Keep in sync with PaccAttentionRequest in rvv_pacc_attention.h.
+    _fields_ = [
+        ("query", ctypes.c_void_p),
+        ("key", ctypes.c_void_p),
+        ("value", ctypes.c_void_p),
+        ("output", ctypes.c_void_p),
+        ("pages", ctypes.c_void_p),
+        ("query_stride", ctypes.c_int64),
+        ("query_head_stride", ctypes.c_int64),
+        ("cache_stride", ctypes.c_int64),
+        ("cache_head_stride", ctypes.c_int64),
+        ("query_tokens", ctypes.c_int32),
+        ("kv_tokens", ctypes.c_int32),
+        ("page_size", ctypes.c_int32),
+    ]
+
+
+@dataclass(frozen=True)
+class _CPUAttentionSpan:
+    queries: slice
+    pages: torch.Tensor
+    offsets: torch.Tensor
+    seq_lens: torch.Tensor
+    scheduler: torch.Tensor
+
+
+@dataclass(frozen=True)
+class PACCPrefillPlan:
+    request: int
+    queries: slice
+    kv_tokens: int
+    cpu_spans: tuple[_CPUAttentionSpan, ...]
+
+
+class PACCAttentionBackend:
+    def __init__(
+        self,
+        pacc: "PACCLinearBackend",
+        submit,
+        wait,
+        supports_prefill,
+        tiled_kv: bool = False,
+    ):
+        self.pacc = pacc
+        self.submit = submit
+        self.wait = wait
+        self.supports_prefill = supports_prefill
+        self.tiled_kv = tiled_kv
+        cpu_share = getattr(pacc.library, "rvv_pacc_attention_cpu_share", None)
+        self.cpu_share: int | None = None
+        if cpu_share is not None:
+            cpu_share.argtypes = []
+            cpu_share.restype = ctypes.c_int
+            self.cpu_share = cpu_share()
+        self.cpu_share_for_kv = (
+            getattr(pacc.library, "rvv_pacc_attention_cpu_share_for_kv", None)
+            if tiled_kv
+            else None
+        )
+        if self.cpu_share_for_kv is not None:
+            self.cpu_share_for_kv.argtypes = [ctypes.c_int]
+            self.cpu_share_for_kv.restype = ctypes.c_int
+        self.packed_query_share = 0
+        packed_share = getattr(
+            pacc.library, "rvv_pacc_attention_cpu_share_with_packed_query", None
+        )
+        if tiled_kv and packed_share is not None:
+            from vllm import _C
+
+            cpu_library = ctypes.CDLL(_C.__file__)
+            supports_q_pack = getattr(
+                cpu_library, "cpu_attn_rvv_prefill_pack_available", None
+            )
+            if supports_q_pack is not None and supports_q_pack():
+                share_for_paired_pv = getattr(
+                    pacc.library, "rvv_pacc_attention_cpu_share_with_paired_pv", None
+                )
+                supports_paired_pv = getattr(
+                    cpu_library, "cpu_attn_rvv_prefill_paired_pv_available", None
+                )
+                share = packed_share
+                if (
+                    share_for_paired_pv is not None
+                    and supports_paired_pv is not None
+                    and supports_paired_pv()
+                ):
+                    share = share_for_paired_pv
+                share.argtypes = []
+                share.restype = ctypes.c_int
+                self.packed_query_share = share()
+        submit.argtypes = [ctypes.c_void_p, ctypes.POINTER(_AttentionRequest)]
+        submit.restype = ctypes.c_int
+        wait.argtypes = [ctypes.c_void_p]
+        wait.restype = ctypes.c_int
+
+    def _plan(self, metadata: CPUAttentionMetadata) -> PACCPrefillPlan | None:
+        offsets = metadata.query_start_loc.tolist()
+        lengths = metadata.seq_lens.tolist()
+        query_lengths = [end - start for start, end in pairwise(offsets)]
+        if (
+            offsets[0] != 0
+            or offsets[-1] != metadata.num_actual_tokens
+            or any(q <= 0 or kv < q for q, kv in zip(query_lengths, lengths))
+            or metadata.scheduler_metadata is None
+            or not self.supports_prefill(metadata.scheduler_metadata)
+        ):
+            return None
+
+        work = [q * (2 * kv - q + 1) for q, kv in zip(query_lengths, lengths)]
+        total_work = sum(work)
+        candidates = []
+        # A device launch can process the suffix of one request. Prefer the
+        # shortest estimated CPU/device critical path across eligible requests.
+        for request in reversed(range(len(lengths))):
+            query_tokens = query_lengths[request]
+            kv_tokens = lengths[request]
+            cached_tokens = kv_tokens - query_tokens
+            if (
+                cached_tokens % _KV_ALIGNMENT
+                or query_tokens < 512
+                or work[request] < 1024 * 1025
+            ):
+                continue
+            use_packed_split = (
+                0 < self.packed_query_share < _WORK_SHARE_SCALE
+                and len(lengths) == 1
+                and cached_tokens >= 24576
+                and query_tokens >= 2048
+            )
+            if use_packed_split:
+                share = self.packed_query_share
+            elif self.cpu_share_for_kv is None:
+                share = (45 if self.cpu_share is None else self.cpu_share) * 10
+            else:
+                share = self.cpu_share_for_kv(kv_tokens) * 10
+            if not 0 < share < _WORK_SHARE_SCALE:
+                continue
+            other_work = total_work - work[request]
+            extent = work[request] - query_tokens
+            device_share = _WORK_SHARE_SCALE - share
+            cpu_extent = (
+                share * extent - device_share * other_work
+            ) // _WORK_SHARE_SCALE
+            target = isqrt(cached_tokens * cached_tokens + max(0, cpu_extent))
+            cut = (target - cached_tokens + _KV_ALIGNMENT // 2) // _KV_ALIGNMENT
+            cut *= _KV_ALIGNMENT
+            suffix_blocks = (query_tokens - cut + _KV_ALIGNMENT - 1) // _KV_ALIGNMENT
+            tail = query_tokens % _KV_ALIGNMENT
+            # Keep the two KV heads balanced over all four devices on long
+            # single-request launches.
+            if (
+                self.tiled_kv
+                and len(lengths) == 1
+                and cached_tokens >= 8192
+                and query_tokens >= 2048
+                and cut > 0
+                and suffix_blocks > 2
+                and suffix_blocks % 2
+                and (not use_packed_split or 0 < tail < _KV_ALIGNMENT // 2)
+            ):
+                cut += _KV_ALIGNMENT
+            if cut >= query_tokens or (
+                not cut and (self.cpu_share is None or len(lengths) == 1)
+            ):
+                continue
+            cpu_work = other_work + cut * (2 * cached_tokens + cut + 1)
+            cost = max(cpu_work / share, (total_work - cpu_work) / device_share)
+            candidates.append((cost, request, cut))
+
+        for _, request, cut in sorted(candidates, key=lambda candidate: candidate[0]):
+            plan = self._split(metadata, offsets, lengths, request, cut)
+            if plan is not None:
+                return plan
+        return None
+
+    def _split(
+        self,
+        metadata: CPUAttentionMetadata,
+        offsets: list[int],
+        lengths: list[int],
+        request: int,
+        cut: int,
+    ) -> PACCPrefillPlan | None:
+        end = offsets[request + 1]
+        begin = offsets[request] + cut
+        cpu_spans = []
+        if begin:
+            prefix_end = request + int(cut > 0)
+            prefix_offsets = offsets[: prefix_end + 1]
+            prefix_offsets[-1] = begin
+            prefix_lengths = lengths[:prefix_end]
+            if cut:
+                prefix_lengths[-1] -= end - begin
+            cpu_spans.append(
+                self._cpu_span(
+                    metadata,
+                    slice(0, begin),
+                    slice(0, prefix_end),
+                    prefix_offsets,
+                    prefix_lengths,
+                )
+            )
+        if end < offsets[-1]:
+            cpu_spans.append(
+                self._cpu_span(
+                    metadata,
+                    slice(end, offsets[-1]),
+                    slice(request + 1, None),
+                    [offset - end for offset in offsets[request + 1 :]],
+                    lengths[request + 1 :],
+                )
+            )
+        if not all(self.supports_prefill(span.scheduler) for span in cpu_spans):
+            return None
+        return PACCPrefillPlan(
+            request, slice(begin, end), lengths[request], tuple(cpu_spans)
+        )
+
+    def _cpu_span(
+        self,
+        metadata: CPUAttentionMetadata,
+        queries: slice,
+        requests: slice,
+        offsets: list[int],
+        lengths: list[int],
+    ) -> _CPUAttentionSpan:
+        cpu_offsets = metadata.query_start_loc.new_tensor(offsets)
+        seq_lens = metadata.seq_lens.new_tensor(lengths)
+        scheduler = ops.cpu_attn_get_scheduler_metadata(
+            num_reqs=len(lengths),
+            num_heads=16,
+            num_kv_heads=2,
+            head_dim=256,
+            seq_lens=seq_lens,
+            dtype=torch.bfloat16,
+            query_start_loc=cpu_offsets,
+            causal=True,
+            sliding_window_size=-1,
+            isa="rvv",
+            enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+            dynamic_causal=None,
+            kv_cache_dtype="auto",
+        )
+        return _CPUAttentionSpan(
+            queries, metadata.block_table[requests], cpu_offsets, seq_lens, scheduler
+        )
+
+    def run(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        metadata: CPUAttentionMetadata,
+    ) -> bool:
+        num_requests = metadata.seq_lens.numel()
+        if (
+            metadata.max_query_len < 512
+            or num_requests == 0
+            or query.size(0) != metadata.num_actual_tokens
+            or metadata.query_start_loc.numel() != num_requests + 1
+            or metadata.dynamic_causal is not None
+            or not metadata.causal
+            or query.shape[1:] != (16, 256)
+            or query.stride(-1) != 1
+            or output.shape != query.shape
+            or not output.is_contiguous()
+            or key.shape != value.shape
+            or key.size(1) != 2
+            or key.size(3) != 256
+            or key.size(2) % _KV_ALIGNMENT
+            or key.stride() != value.stride()
+            or key.stride()[2:] != (256, 1)
+            or not all(t.dtype == torch.bfloat16 for t in (query, key, value, output))
+            or metadata.block_table.dtype != torch.int32
+            or metadata.block_table.stride(1) != 1
+        ):
+            return False
+        plan = metadata.pacc_prefill_plan
+        if plan is None:
+            plan = self._plan(metadata)
+            if plan is None:
+                return False
+            metadata.pacc_prefill_plan = plan
+
+        request = _AttentionRequest(
+            query[plan.queries].data_ptr(),
+            key.data_ptr(),
+            value.data_ptr(),
+            output[plan.queries].data_ptr(),
+            metadata.block_table[plan.request].data_ptr(),
+            query.stride(0),
+            query.stride(1),
+            key.stride(0),
+            key.stride(1),
+            plan.queries.stop - plan.queries.start,
+            plan.kv_tokens,
+            key.size(2),
+        )
+        with self.pacc.lock:
+            if self.submit(self.pacc.devices, ctypes.byref(request)) != 0:
+                return False
+            try:
+                for span in plan.cpu_spans:
+                    ops.cpu_attention_with_kv_cache(
+                        query=query[span.queries],
+                        key_cache=key,
+                        value_cache=value,
+                        output=output[span.queries],
+                        query_start_loc=span.offsets,
+                        seq_lens=span.seq_lens,
+                        scale=_QUERY_SCALE,
+                        causal=True,
+                        alibi_slopes=None,
+                        sliding_window=-1,
+                        block_table=span.pages,
+                        softcap=0,
+                        scheduler_metadata=span.scheduler,
+                        s_aux=None,
+                        tiled_kv=self.tiled_kv,
+                    )
+            finally:
+                status = self.wait(self.pacc.devices)
+        if status != 0:
+            return False
+        calls = self.pacc.calls
+        calls["pacc_hybrid_attention"] = calls.get("pacc_hybrid_attention", 0) + 1
+        return True
+
+
+@contextmanager
+def pacc_attention_dispatch(pacc: "PACCLinearBackend", vllm_config: "VllmConfig"):
+    submit = getattr(pacc.library, "rvv_pacc_attention_submit", None)
+    wait = getattr(pacc.library, "rvv_pacc_attention_wait", None)
+    supports_prefill = getattr(torch.ops._C, "cpu_attn_supports_pacc_prefill", None)
+    if submit is None or wait is None or supports_prefill is None:
+        logger.info("The loaded libraries do not provide PACC prefill attention")
+        yield
+        return
+
+    cpu_supports_tiled = getattr(torch.ops._C, "cpu_attn_supports_tiled_kv", None)
+    tiled_submit = getattr(pacc.library, "rvv_pacc_attention_submit_tiled_kv", None)
+    # The page payload stays private to this engine.
+    tiled_kv = (
+        vllm_config.kv_transfer_config is None
+        and vllm_config.model_config.dtype == torch.bfloat16
+        and cpu_supports_tiled is not None
+        and cpu_supports_tiled()
+        and tiled_submit is not None
+    )
+    backend = PACCAttentionBackend(
+        pacc, tiled_submit if tiled_kv else submit, wait, supports_prefill, tiled_kv
+    )
+    layers = get_layers_from_vllm_config(vllm_config, Attention)
+    attached = []
+    for layer in layers.values():
+        impl = layer.impl
+        if (
+            isinstance(impl, CPUAttentionBackendImpl)
+            and impl.attn_type == AttentionType.DECODER
+            and impl.num_heads == 16
+            and impl.num_kv_heads == 2
+            and impl.head_size == 256
+            and impl.scale == _QUERY_SCALE
+            and impl.sliding_window == -1
+            and impl.logits_soft_cap == 0
+            and impl.alibi_slopes is None
+            and impl.sinks is None
+            and impl.kv_cache_dtype in ("auto", "bfloat16")
+        ):
+            impl.pacc_prefill = backend
+            impl.tiled_kv = tiled_kv
+            attached.append(impl)
+    try:
+        logger.info(
+            "P870 and PACC prefill attention enabled for %d layers", len(attached)
+        )
+        if tiled_kv and attached:
+            logger.info("Using tiled RVV KV pages for %d layers", len(attached))
+        yield
+    finally:
+        for impl in attached:
+            impl.pacc_prefill = None
+            impl.tiled_kv = False

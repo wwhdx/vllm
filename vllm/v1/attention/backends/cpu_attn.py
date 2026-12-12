@@ -6,6 +6,10 @@ from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
+    from vllm.v1.worker.cpu.rvv.rvv_pacc_attention import (
+        PACCAttentionBackend,
+        PACCPrefillPlan,
+    )
 
 import torch
 
@@ -134,6 +138,10 @@ class CPUAttentionMetadata:
     sdpa_start_loc: torch.Tensor | None = None
 
     encoder_cache: torch.Tensor | None = None
+    pacc_prefill_plan: "PACCPrefillPlan | None" = None
+    rvv_final_kv_only: bool = False
+    rvv_final_moe_rows: torch.Tensor | None = None
+    rvv_final_moe_reqs: torch.Tensor | None = None
 
 
 class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]):
@@ -338,6 +346,8 @@ class CPUAttentionBackendImpl(AttentionImpl):
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         self.attn_type = attn_type
+        self.pacc_prefill: "PACCAttentionBackend | None" = None
+        self.tiled_kv = False
 
         self.sinks = sinks
         if self.sinks is not None:
@@ -439,6 +449,15 @@ class CPUAttentionBackendImpl(AttentionImpl):
                 kv_cache_dtype=self.kv_cache_dtype,
             )
 
+        if self.pacc_prefill is not None and self.pacc_prefill.run(
+            query[:num_actual_tokens],
+            key_cache,
+            value_cache,
+            output[:num_actual_tokens],
+            attn_metadata,
+        ):
+            return output
+
         # The CPU kernel executes attention sinks natively in bf16. If the
         # sinks tensor is anything other than bf16, cast it to fp32 so it is
         # executed in full float precision (done lazily here, after weights
@@ -467,6 +486,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
             k_scale=layer._k_scale_float,
             v_scale=layer._v_scale_float,
             kv_cache_dtype=self.kv_cache_dtype,
+            tiled_kv=self.tiled_kv,
         )
 
         return output
@@ -495,6 +515,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
             k_scale=layer._k_scale_float,
             v_scale=layer._v_scale_float,
             kv_cache_dtype=self.kv_cache_dtype,
+            tiled_kv=self.tiled_kv,
         )
 
 

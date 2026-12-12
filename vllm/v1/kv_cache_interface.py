@@ -1244,6 +1244,22 @@ def is_mamba_prefill_checkpoint_valid(
     )
 
 
+def get_mamba_prefill_junction_column(
+    query_start: int, query_end: int, junction: int, block_size: int
+) -> int:
+    """Return the aligned junction's column before the final checkpoint."""
+    tail_col = cdiv(query_end, block_size) - 2
+    junction_col = junction // block_size - 1
+    if (
+        query_start < junction
+        and query_start % block_size == 0
+        and junction % block_size == 0
+        and junction_col < tail_col
+    ):
+        return junction_col
+    return -1
+
+
 @dataclass(frozen=True)
 class EncoderOnlyAttentionSpec(AttentionSpec):
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
