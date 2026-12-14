@@ -65,7 +65,7 @@ if (VLLM_QWEN36_PACC_SDK)
         "${rvv_dir}/rvv_pacc_attention.cpp"
         "${rvv_dir}/rvv_pacc_gdn.cpp")
     set_source_files_properties("${rvv_dir}/rvv_pacc_attention.cpp"
-        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-march=rv64gcv_zvbb_zfbfmin_zvfbfwma_zvfh_xsfvfexpa_xsfvfexp32e")
     set_target_properties(rvv_qwen36_pacc PROPERTIES PREFIX "")
     target_include_directories(rvv_qwen36_pacc PRIVATE "${VLLM_QWEN36_PACC_SDK}/include")
     target_compile_options(rvv_qwen36_pacc PRIVATE

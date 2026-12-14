@@ -11,10 +11,11 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <vector>
 #include <unistd.h>
 
-#include <riscv_vector.h>
+#include <sifive_vector.h>
 
 #include "pacc.h"
 
@@ -33,8 +34,6 @@ constexpr int ScoreStride = 2 * Tile;
 constexpr int TokensPerTile = Tile / Group;
 constexpr int TokensPerBlock = 4 * TokensPerTile;
 constexpr int PipelineMinKvTokens = 8192;
-// Move three full six-row PV tiles to the paired core.
-constexpr int HelperPvRows = 18;
 constexpr float QueryScale = 1.0f / 16.0f;
 
 // In this range the scaled query and each single-step BF16 product are
@@ -79,13 +78,25 @@ static_assert(sizeof(ComputeStorage) == Bank);
 
 struct Panel {
   uint16_t key[2][Width * Tile];
-  __bf16 value[PanelKeys * Width];
+  union {
+    __bf16 value[PanelKeys * Width];
+    _Float16 half_value[PanelKeys * Width];
+  };
+  alignas(64) float peaks[2][PanelKeys / SoftmaxKeys][ScoreStride];
+  bool fp16;
   alignas(64) float coefficient[2][PanelKeys / SoftmaxKeys][2 * Tile];
   int rescale_mask[2];
   int pv_keys[2];
   alignas(64) float alternate_score[PanelKeys * ScoreStride];
 };
 static_assert(sizeof(Panel) <= Bank);
+
+// TK=2 consumes the two K lanes from register groups four registers
+// apart. Apply the same permutation to each eight-row group of Q and K.
+constexpr int matrix_row(int d) {
+  return (d & ~7) + ((d & 1) << 2) + ((d & 7) >> 1);
+}
+static_assert(Width % 8 == 0 && SoftmaxKeys % 2 == 0);
 
 bool pack_query(const PaccAttentionRequest& attn, const QueryBlock& block,
                 int offset, int rows, uint16_t* dst) {
@@ -116,7 +127,7 @@ bool pack_query(const PaccAttentionRequest& attn, const QueryBlock& block,
         : "memory");
   }
   for (long d = 0; d < Tile; ++d) {
-    uint16_t* out = dst + d * Tile;
+    uint16_t* out = dst + matrix_row(d) * Tile;
     asm volatile(
         ".option push\n.option arch, +xsfmm64t,+xsfmm32a16f\n"
         "sf.vste16 %[t0], (%[out0])\nsf.vste16 %[t2], (%[out1])\n"
@@ -177,9 +188,27 @@ bool pack_key(const PaccAttentionRequest& attn, const QueryBlock& block,
       const uint16_t* page =
           attn.key + attn.pages[pos / attn.page_size] * attn.cache_stride +
           head + offset;
+      if constexpr (!Validate) {
+        // Full 32-key stripes are contiguous. Expose all eight loads and
+        // their permuted destinations to the scheduler at once.
+        if (pitch == SoftmaxKeys && take == SoftmaxKeys) {
+          for (int d = 0; d < Width; d += 8) {
+            uint16_t* out = panel.key[half] + d * Tile + copied;
+#pragma clang loop unroll(full)
+            for (int r = 0; r < 8; ++r) {
+              const auto x = __riscv_vle16_v_u16m1(page + (d + r) * SoftmaxKeys,
+                                                   SoftmaxKeys);
+              __riscv_vse16_v_u16m1(out + (matrix_row(r)) * Tile, x,
+                                    SoftmaxKeys);
+            }
+          }
+          copied += take;
+          continue;
+        }
+      }
       auto invalid = __riscv_vmclr_m_b16(take);
       for (int d = 0; d < Width; ++d) {
-        uint16_t* dst = panel.key[half] + d * Tile + copied;
+        uint16_t* dst = panel.key[half] + matrix_row(d) * Tile + copied;
         const auto key = __riscv_vle16_v_u16m1(page + int64_t(d) * pitch, take);
         if constexpr (Validate) {
           const auto magnitude = __riscv_vand_vx_u16m1(key, 0x7fff, take);
@@ -202,14 +231,14 @@ bool pack_key(const PaccAttentionRequest& attn, const QueryBlock& block,
     if (keys < Tile) {
       const auto zero = __riscv_vmv_v_x_u16m1(0, Tile - keys);
       for (int d = 0; d < Width; ++d)
-        __riscv_vse16_v_u16m1(panel.key[half] + d * Tile + keys, zero,
-                              Tile - keys);
+        __riscv_vse16_v_u16m1(panel.key[half] + matrix_row(d) * Tile + keys,
+                              zero, Tile - keys);
     }
   }
   return valid;
 }
 
-template <bool Validate>
+template <bool Validate, bool Fp16>
 bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
                       Panel& panel, int first, int count) {
   constexpr int Columns = Width / 2;
@@ -225,17 +254,25 @@ bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
                        head + (offset / SoftmaxKeys) * SoftmaxKeys * Width;
     for (int half = 0; half < 2; ++half) {
       const auto* src = base + (half * SoftmaxKeys + lane) * Columns;
-      auto* out = panel.value + (half * PanelKeys + copied) * Columns;
+      const int offset_v = (half * PanelKeys + copied) * Columns;
       for (int i = 0, vl; i < take * Columns; i += vl) {
-        vl = __riscv_vsetvl_e16m8(take * Columns - i);
-        const auto values = __riscv_vle16_v_bf16m8(src + i, vl);
+        vl = __riscv_vsetvl_e16m4(take * Columns - i);
+        const auto values = __riscv_vle16_v_bf16m4(src + i, vl);
         if constexpr (Validate) {
-          const auto bits = __riscv_vreinterpret_v_bf16m8_u16m8(values);
-          const auto mag = __riscv_vand_vx_u16m8(bits, 0x7fff, vl);
-          const auto nonfinite = __riscv_vmsgeu_vx_u16m8_b2(mag, 0x7f80, vl);
-          valid &= __riscv_vfirst_m_b2(nonfinite, vl) < 0;
+          const auto bits = __riscv_vreinterpret_v_bf16m4_u16m4(values);
+          const auto mag = __riscv_vand_vx_u16m4(bits, 0x7fff, vl);
+          // 0x4780 is BF16 65536, the first magnitude above FP16 max.
+          const auto bad =
+              __riscv_vmsgeu_vx_u16m4_b4(mag, Fp16 ? 0x4780 : 0x7f80, vl);
+          valid &= __riscv_vfirst_m_b4(bad, vl) < 0;
         }
-        __riscv_vse16_v_bf16m8(out + i, values, vl);
+        if constexpr (Fp16) {
+          const auto wide = __riscv_vfwcvtbf16_f_f_v_f32m8(values, vl);
+          __riscv_vse16_v_f16m4(panel.half_value + offset_v + i,
+                                __riscv_vfncvt_f_f_w_f16m4(wide, vl), vl);
+        } else {
+          __riscv_vse16_v_bf16m4(panel.value + offset_v + i, values, vl);
+        }
       }
     }
     copied += take;
@@ -246,8 +283,14 @@ bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
 template <bool Validate>
 bool pack_value(const PaccAttentionRequest& attn, const QueryBlock& block,
                 Panel& panel, int first, int count, bool tiled_kv) {
+  // Publish the panel format together with the packed data. Repack large V
+  // in BF16 so finite outliers cannot overflow the FP16 matrix operands.
+  panel.fp16 =
+      tiled_kv && attn.kv_tokens >= PipelineMinKvTokens &&
+      pack_tiled_value<Validate, true>(attn, block, panel, first, count);
+  if (panel.fp16) return true;
   if (tiled_kv)
-    return pack_tiled_value<Validate>(attn, block, panel, first, count);
+    return pack_tiled_value<Validate, false>(attn, block, panel, first, count);
   const long head = block.head * attn.cache_head_stride;
   bool valid = true;
   int copied = 0;
@@ -286,26 +329,26 @@ bool pack_value(const PaccAttentionRequest& attn, const QueryBlock& block,
 
 template <bool TwoQ, bool TwoK>
 void qk(const uint16_t* a0, const uint16_t* a1, const Panel& panel,
-        float* score0, float* score1) {
+        float* score0, float* score1, float* peaks) {
   const uint16_t* b0 = panel.key[0];
   const uint16_t* b1 = panel.key[1];
-  int blocks = Width / 4;
+  int blocks = Width / 8;
   asm volatile(
       MATRIX_BF16
       "sf.vsettnt zero, %[edge], e16alt, w2\n"
       "sf.vsettm zero, %[edge]\n"
-      "sf.vsettk zero, %[pair]\n"
+      "sf.vsettk zero, %[depth]\n"
       "sf.vtzero.t mt0\n"
       ".if %[two_k]\nsf.vtzero.t mt4\n.endif\n"
       ".if %[two_q]\nsf.vtzero.t mt8\n.endif\n"
       ".if %[two_q] && %[two_k]\nsf.vtzero.t mt12\n.endif\n"
       "1:\n"
-      "vl4re16.v v0, (%[a0])\n"
-      "addi %[a0], %[a0], 512\n"
-      "vl4re16.v v16, (%[b0])\n"
-      "addi %[b0], %[b0], 512\n"
-      ".if %[two_k]\nvl4re16.v v24, (%[b1])\naddi %[b1], %[b1], 512\n.endif\n"
-      ".if %[two_q]\nvl4re16.v v8, (%[a1])\naddi %[a1], %[a1], 512\n.endif\n"
+      "vl8re16.v v0, (%[a0])\n"
+      "addi %[a0], %[a0], 1024\n"
+      "vl8re16.v v16, (%[b0])\n"
+      "addi %[b0], %[b0], 1024\n"
+      ".if %[two_k]\nvl8re16.v v24, (%[b1])\naddi %[b1], %[b1], 1024\n.endif\n"
+      ".if %[two_q]\nvl8re16.v v8, (%[a1])\naddi %[a1], %[a1], 1024\n.endif\n"
       ".macro aq i,j,k,l\n"
       "sf.mm.f.f mt0, v\\i, v\\k\n"
       ".if %[two_k]\nsf.mm.f.f mt4, v\\i, v\\l\n.endif\n"
@@ -318,7 +361,7 @@ void qk(const uint16_t* a0, const uint16_t* a1, const Panel& panel,
       "bnez %[blocks], 1b\n" MATRIX_END
       : [a0] "+&r"(a0), [a1] "+&r"(a1), [b0] "+&r"(b0), [b1] "+&r"(b1),
         [blocks] "+&r"(blocks)
-      : [edge] "r"(Tile), [pair] "r"(1), [two_q] "i"(TwoQ), [two_k] "i"(TwoK)
+      : [edge] "r"(Tile), [depth] "r"(2), [two_q] "i"(TwoQ), [two_k] "i"(TwoK)
       : VREGS);
 
   long t0 = 1L << 24, t4 = t0 | (4L << 27);
@@ -326,6 +369,44 @@ void qk(const uint16_t* a0, const uint16_t* a1, const Panel& panel,
   long count = Tile;
   float* score_k1 = score0 + 2 * Tile * Tile;
   float* score_qk1 = score1 + 2 * Tile * Tile;
+  if constexpr (TwoQ && TwoK) {
+    // Collect one maximum per 32 keys as we write the four score tiles.
+    // Masked rows still take the causal scan in softmax.
+    static_assert(SoftmaxKeys == 32 && ScoreStride == 128);
+    long runs;
+    const float neg = -std::numeric_limits<float>::infinity();
+    asm volatile(MATRIX_BF16
+                 "sf.vsettnt zero, %[edge], e32, w1\n"
+                 "1:\n"
+                 "vfmv.v.f v8, %[neg]\nvfmv.v.f v10, %[neg]\n"
+                 "vfmv.v.f v12, %[neg]\nvfmv.v.f v14, %[neg]\n"
+                 "li %[runs], 32\n"
+                 "2:\n"
+                 "sf.vtmv.v.t v0, %[t0]\nsf.vtmv.v.t v2, %[t8]\n"
+                 "sf.vtmv.v.t v4, %[t4]\nsf.vtmv.v.t v6, %[t12]\n"
+                 "addi %[t0], %[t0], 1\naddi %[t8], %[t8], 1\n"
+                 "addi %[t4], %[t4], 1\naddi %[t12], %[t12], 1\n"
+                 "vfmax.vv v8, v0, v8\nvfmax.vv v10, v2, v10\n"
+                 "vfmax.vv v12, v4, v12\nvfmax.vv v14, v6, v14\n"
+                 "vse32.v v0, (%[s0])\nvse32.v v2, (%[s1])\n"
+                 "vse32.v v4, (%[s2])\nvse32.v v6, (%[s3])\n"
+                 "addi %[s0], %[s0], 512\naddi %[s1], %[s1], 512\n"
+                 "addi %[s2], %[s2], 512\naddi %[s3], %[s3], 512\n"
+                 "addi %[runs], %[runs], -1\nbnez %[runs], 2b\n"
+                 "vse32.v v8, (%[peak])\naddi %[peak], %[peak], 256\n"
+                 "vse32.v v10, (%[peak])\naddi %[peak], %[peak], 768\n"
+                 "vse32.v v12, (%[peak])\naddi %[peak], %[peak], 256\n"
+                 "vse32.v v14, (%[peak])\naddi %[peak], %[peak], -768\n"
+                 "addi %[count], %[count], -32\nbnez %[count], 1b\n"
+                 "sf.vtdiscard\n" MATRIX_END
+                 : [s0] "+&r"(score0), [s1] "+&r"(score1), [s2] "+&r"(score_k1),
+                   [s3] "+&r"(score_qk1), [t0] "+&r"(t0), [t4] "+&r"(t4),
+                   [t8] "+&r"(t8), [t12] "+&r"(t12), [runs] "=&r"(runs),
+                   [peak] "+&r"(peaks), [count] "+&r"(count)
+                 : [neg] "f"(neg), [edge] "r"(Tile)
+                 : VREGS);
+    return;
+  }
   asm volatile(
       MATRIX_BF16
       "sf.vsettnt zero, %[edge], e32, w1\n"
@@ -353,28 +434,9 @@ void qk(const uint16_t* a0, const uint16_t* a1, const Panel& panel,
 }
 
 inline vfloat32m4_t prob_exp(vfloat32m4_t x, size_t rows) {
-  const auto clipped = __riscv_vfmin_vf_f32m4(
-      __riscv_vfmax_vf_f32m4(x, -87.3365447505f, rows), 88.7228391117f, rows);
-  const auto scaled =
-      __riscv_vfmul_vf_f32m4(clipped, 1.44269504088896341f, rows);
-  const auto n = __riscv_vfcvt_x_f_v_i32m4(scaled, rows);
-  const auto r =
-      __riscv_vfsub_vv_f32m4(scaled, __riscv_vfcvt_f_x_v_f32m4(n, rows), rows);
-  auto p = __riscv_vfmv_v_f_f32m4(0.001333355810164f, rows);
-  p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, r, rows),
-                             0.009618129107628f, rows);
-  p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, r, rows),
-                             0.055504108664821f, rows);
-  p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, r, rows),
-                             0.240226506959101f, rows);
-  p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, r, rows),
-                             0.693147180559945f, rows);
-  p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, r, rows), 1.0f, rows);
-  const auto biased =
-      __riscv_vmax_vx_i32m4(__riscv_vadd_vx_i32m4(n, 127, rows), 0, rows);
-  const auto bits = __riscv_vsll_vx_i32m4(biased, 23, rows);
-  return __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(bits),
-                                rows);
+  // X390 only. Keep the FP32 lower bound for masked scores.
+  const auto clipped = __riscv_vfmax_vf_f32m4(x, -87.3365447505f, rows);
+  return __riscv_sf_vfexp_v_f32m4(clipped, rows);
 }
 
 struct alignas(64) SoftmaxState {
@@ -387,7 +449,8 @@ inline vfloat32m4_t exp_lane(float* scores, int lane, vfloat32m4_t maximum,
                              int rows) {
   float* p = scores + lane * ScoreStride;
   const auto x = __riscv_vle32_v_f32m4(p, rows);
-  const auto probability = prob_exp(__riscv_vfsub_vv_f32m4(x, maximum, rows), rows);
+  const auto probability =
+      prob_exp(__riscv_vfsub_vv_f32m4(x, maximum, rows), rows);
   __riscv_vse32_v_f32m4(p, probability, rows);
   return probability;
 }
@@ -399,8 +462,8 @@ inline vfloat32m4_t exp_pair(float* p, int lane, vfloat32m4_t maximum,
   return __riscv_vfadd_vv_f32m4(a, b, rows);
 }
 
-inline vfloat32m4_t exp_sum_column(float* p, int column,
-                                   vfloat32m4_t maximum, int rows) {
+inline vfloat32m4_t exp_sum_column(float* p, int column, vfloat32m4_t maximum,
+                                   int rows) {
   const auto c0 = exp_pair(p, column, maximum, rows);
   const auto c1 = exp_pair(p, column + 4, maximum, rows);
   const auto a = __riscv_vfadd_vv_f32m4(c0, c1, rows);
@@ -411,7 +474,7 @@ inline vfloat32m4_t exp_sum_column(float* p, int column,
 }
 
 bool softmax(float* score, SoftmaxState& state, int pos, int first_key,
-             int slice, int rows, float* coefficients) {
+             int slice, int rows, float* coefficients, const float* peak) {
   const float neg_inf = -std::numeric_limits<float>::infinity();
   float* probability = score + slice * ScoreStride;
   const auto old_max =
@@ -426,9 +489,14 @@ bool softmax(float* score, SoftmaxState& state, int pos, int first_key,
         __riscv_vsrl_vx_u32m4(__riscv_vid_v_u32m4(rows), 3, rows), pos, rows);
   }
   auto maximum = old_max;
-  for (int k = 0; k < dense; ++k) {
-    auto x = __riscv_vle32_v_f32m4(probability + k * ScoreStride, rows);
-    maximum = __riscv_vfmax_vv_f32m4(maximum, x, rows);
+  if (peak && !mask_lanes) {
+    maximum = __riscv_vfmax_vv_f32m4(maximum, __riscv_vle32_v_f32m4(peak, rows),
+                                     rows);
+  } else {
+    for (int k = 0; k < dense; ++k) {
+      auto x = __riscv_vle32_v_f32m4(probability + k * ScoreStride, rows);
+      maximum = __riscv_vfmax_vv_f32m4(maximum, x, rows);
+    }
   }
   for (int k = dense; k < SoftmaxKeys; ++k) {
     auto* score = probability + k * ScoreStride;
@@ -477,7 +545,7 @@ bool softmax(float* score, SoftmaxState& state, int pos, int first_key,
   return changed;
 }
 
-template <bool Rescale, int Rows, bool TiledValue>
+template <bool Rescale, int Rows, bool TiledValue, bool Fp16>
 [[gnu::noinline]] void pv_rows(ComputeStorage& scratch, const float* score,
                                const Panel& panel, int owner, int first_key,
                                int keys, int first_row, int end_row, int col,
@@ -522,25 +590,33 @@ template <bool Rescale, int Rows, bool TiledValue>
         }
       }
       const float* p = score + slice * ScoreStride + r;
-      const auto* b = panel.value + slice * ValuePitch +
-                      (TiledValue ? col * PanelKeys : col);
+      using Value = std::conditional_t<Fp16, _Float16, __bf16>;
+      const Value* base;
+      if constexpr (Fp16)
+        base = panel.half_value;
+      else
+        base = panel.value;
+      const auto* b =
+          base + slice * ValuePitch + (TiledValue ? col * PanelKeys : col);
       if constexpr (Rows == 6) {
         // Six e32,m4 accumulators leave two groups for widened V. Load pairs
         // into the upper half of each group and accumulate in ascending K.
         static_assert(ScoreStride * sizeof(float) == 512);
         int pairs = SoftmaxKeys / 2;
-        const __bf16* next;
+        const Value* next;
         asm volatile(
             "1:\n"
             "vl2re16.v v26, (%[values])\n"
             "addi %[next], %[values], %[value_step]\n"
             "vl2re16.v v30, (%[next])\n"
             "vsetvli zero, %[vl], e16,m2,ta,ma\n"
-            "vfwcvtbf16.f.f.v v24, v26\n"
+            ".if %[fp16]\nvfwcvt.f.f.v v24, v26\n.else\nvfwcvtbf16.f.f.v v24, "
+            "v26\n.endif\n"
             "flw ft0, 0(%[prob])\nflw ft1, 4(%[prob])\n"
             "flw ft2, 8(%[prob])\nflw ft3, 12(%[prob])\n"
             "flw ft4, 16(%[prob])\nflw ft5, 20(%[prob])\n"
-            "vfwcvtbf16.f.f.v v28, v30\n"
+            ".if %[fp16]\nvfwcvt.f.f.v v28, v30\n.else\nvfwcvtbf16.f.f.v v28, "
+            "v30\n.endif\n"
             "flw ft6, 512(%[prob])\nflw ft7, 516(%[prob])\n"
             "flw ft8, 520(%[prob])\nflw ft9, 524(%[prob])\n"
             "flw ft10, 528(%[prob])\nflw ft11, 532(%[prob])\n"
@@ -558,16 +634,21 @@ template <bool Rescale, int Rows, bool TiledValue>
               [a3] "+&vr"(a3), [a4] "+&vr"(a4), [a5] "+&vr"(a5),
               [prob] "+&r"(p), [values] "+&r"(b), [pairs] "+&r"(pairs),
               [next] "=&r"(next)
-            : [vl] "r"(Vl), [value_step] "i"(ValuePitch * sizeof(__bf16)),
-              [value_pair] "i"(2 * ValuePitch * sizeof(__bf16))
+            : [fp16] "i"(Fp16), [vl] "r"(Vl),
+              [value_step] "i"(ValuePitch * sizeof(Value)),
+              [value_pair] "i"(2 * ValuePitch * sizeof(Value))
             : "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "ft0",
               "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "ft8", "ft9",
               "ft10", "ft11", "vl", "vtype", "memory");
       } else {
 #pragma clang loop unroll_count(2)
         for (int k = 0; k < SoftmaxKeys; ++k) {
-          const auto bf = __riscv_vle16_v_bf16m2(b, Vl);
-          const auto v = __riscv_vfwcvtbf16_f_f_v_f32m4(bf, Vl);
+          vfloat32m4_t v;
+          if constexpr (Fp16)
+            v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(b, Vl), Vl);
+          else
+            v = __riscv_vfwcvtbf16_f_f_v_f32m4(__riscv_vle16_v_bf16m2(b, Vl),
+                                               Vl);
           a0 = __riscv_vfmacc_vf_f32m4(a0, p[0], v, Vl);
           a1 = __riscv_vfmacc_vf_f32m4(a1, p[1], v, Vl);
           if constexpr (Rows == 4) {
@@ -592,46 +673,118 @@ template <bool Rescale, int Rows, bool TiledValue>
   }
 }
 
-template <bool Rescale, bool TiledValue>
+template <bool Rescale, bool TiledValue, bool Fp16>
 void pv_rows_with_tail(ComputeStorage& scratch, const float* score,
                        const Panel& panel, int owner, int first_key, int keys,
                        int begin, int end, int col, int rescale_mask) {
   const int bulk = begin + (end - begin) / 6 * 6;
-  pv_rows<Rescale, 6, TiledValue>(scratch, score, panel, owner, first_key, keys,
-                                  begin, bulk, col, rescale_mask);
+  pv_rows<Rescale, 6, TiledValue, Fp16>(scratch, score, panel, owner, first_key,
+                                        keys, begin, bulk, col, rescale_mask);
   // Each query contributes Group rows, so the tail has two or four rows.
   if (end - bulk == 4) {
-    pv_rows<Rescale, 4, TiledValue>(scratch, score, panel, owner, first_key,
-                                    keys, bulk, end, col, rescale_mask);
+    pv_rows<Rescale, 4, TiledValue, Fp16>(scratch, score, panel, owner,
+                                          first_key, keys, bulk, end, col,
+                                          rescale_mask);
   } else if (end != bulk) {
-    pv_rows<Rescale, 2, TiledValue>(scratch, score, panel, owner, first_key,
-                                    keys, bulk, end, col, rescale_mask);
+    pv_rows<Rescale, 2, TiledValue, Fp16>(scratch, score, panel, owner,
+                                          first_key, keys, bulk, end, col,
+                                          rescale_mask);
   }
 }
 
-template <bool TiledValue>
+template <bool TiledValue, bool Fp16>
 void pv_panel_impl(ComputeStorage& scratch, const float* score,
                    const Panel& panel, int owner, int first_key, int keys,
                    int begin, int end, int col, int rescale_mask) {
   if (rescale_mask) {
-    pv_rows_with_tail<true, TiledValue>(scratch, score, panel, owner, first_key,
-                                        keys, begin, end, col, rescale_mask);
+    pv_rows_with_tail<true, TiledValue, Fp16>(scratch, score, panel, owner,
+                                              first_key, keys, begin, end, col,
+                                              rescale_mask);
   } else {
-    pv_rows_with_tail<false, TiledValue>(scratch, score, panel, owner,
-                                         first_key, keys, begin, end, col,
-                                         rescale_mask);
+    pv_rows_with_tail<false, TiledValue, Fp16>(scratch, score, panel, owner,
+                                               first_key, keys, begin, end, col,
+                                               rescale_mask);
   }
+}
+
+// One worker owns 128 rows x 128 columns. The two
+// halves of V are already packed in key-major order by pack_tiled_value.
+template <bool Load>
+inline void move_pv(float* p, long index) {
+  float* q = p + Tile;
+  long other = index + (4L << 27);
+  int rows = Tile;
+  asm volatile(MATRIX_BF16
+               "sf.vsettnt zero, %[edge], e32, w1\n"
+               "1:\n"
+               ".if %[load]\n"
+               "sf.vlte32 %[i], (%[p])\nsf.vlte32 %[j], (%[q])\n"
+               ".else\n"
+               "sf.vste32 %[i], (%[p])\nsf.vste32 %[j], (%[q])\n"
+               ".endif\n"
+               "addi %[p], %[p], 1024\naddi %[q], %[q], 1024\n"
+               "addi %[i], %[i], 1\naddi %[j], %[j], 1\n"
+               "addi %[n], %[n], -1\nbnez %[n], 1b\n" MATRIX_END
+               : [p] "+&r"(p), [q] "+&r"(q), [i] "+&r"(index), [j] "+&r"(other),
+                 [n] "+&r"(rows)
+               : [edge] "r"(Tile), [load] "i"(Load)
+               : "vl", "vtype", "memory");
+}
+
+inline void store_partial(float* out) {
+  move_pv<false>(out, 0);
+  move_pv<false>(out + Tile * Width, 8L << 27);
+  asm volatile(MATRIX_BF16 "sf.vtdiscard\n" MATRIX_END ::: "memory");
+}
+
+void matrix_pv(float* out, const float* p, const _Float16* v, int keys,
+               bool load, bool store) {
+  if (load) {
+    // Reload only if this half was spilled to SRAM.
+    asm volatile(MATRIX_BF16
+                 "sf.vsettnt zero, %0, e32, w1\n"
+                 "sf.vtzero.t mt0\nsf.vtzero.t mt4\n"
+                 "sf.vtzero.t mt8\nsf.vtzero.t mt12\n" MATRIX_END ::"r"(Tile)
+                 : "vl", "vtype", "memory");
+    move_pv<true>(out, 0);
+    move_pv<true>(out + Tile * Width, 8L << 27);
+  }
+  asm volatile(MATRIX_BF16
+               "sf.vsettnt zero, %[tile], e16, w2\n"
+               "sf.vsettm zero, %[tile]\nsf.vsettk zero, %[depth]\n"
+               "1:\n"
+               "vl2re16.v v0, (%[p])\nvl2re16.v v16, (%[v])\n"
+               "addi %[p], %[p], 256\naddi %[v], %[v], 256\n"
+               "vl2re16.v v4, (%[p])\nvl2re16.v v20, (%[v])\n"
+               "sf.mm.f.f mt0, v0, v16\nsf.mm.f.f mt4, v0, v17\n"
+               "sf.mm.f.f mt8, v1, v16\nsf.mm.f.f mt12, v1, v17\n"
+               "addi %[p], %[p], 256\naddi %[v], %[v], 256\n"
+               "addi %[n], %[n], -2\nbnez %[n], 1b\n" MATRIX_END
+               : [p] "+&r"(p), [v] "+&r"(v), [n] "+&r"(keys)
+               : [tile] "r"(Tile), [depth] "r"(2)
+               : VREGS);
+  if (store) {
+    store_partial(out);
+  }
+}
+
+// This predicate must match for both the producer and the paired PV workers.
+bool matrix_panel(const Panel& panel, int first_key, int mask, int rows) {
+  return panel.fp16 && first_key && !mask && rows == 2 * Tile;
 }
 
 void pv_panel(ComputeStorage& scratch, const float* score, const Panel& panel,
               int owner, int first_key, int keys, int begin, int end, int col,
               int rescale_mask, bool tiled_kv) {
-  if (tiled_kv) {
-    pv_panel_impl<true>(scratch, score, panel, owner, first_key, keys, begin,
-                        end, col, rescale_mask);
+  if (panel.fp16) {
+    pv_panel_impl<true, true>(scratch, score, panel, owner, first_key, keys,
+                              begin, end, col, rescale_mask);
+  } else if (tiled_kv) {
+    pv_panel_impl<true, false>(scratch, score, panel, owner, first_key, keys,
+                               begin, end, col, rescale_mask);
   } else {
-    pv_panel_impl<false>(scratch, score, panel, owner, first_key, keys, begin,
-                         end, col, rescale_mask);
+    pv_panel_impl<false, false>(scratch, score, panel, owner, first_key, keys,
+                                begin, end, col, rescale_mask);
   }
 }
 
@@ -655,14 +808,18 @@ void prepare_scores(ComputeStorage& scratch, SoftmaxState& state, Panel& panel,
                     int first_key, int keys) {
   if (q1) {
     if (keys > Tile)
-      qk<true, true>(scratch.q[0], scratch.q[1], panel, score, score + Tile);
+      qk<true, true>(scratch.q[0], scratch.q[1], panel, score, score + Tile,
+                     panel.peaks[owner][0]);
     else
-      qk<true, false>(scratch.q[0], scratch.q[1], panel, score, score + Tile);
+      qk<true, false>(scratch.q[0], scratch.q[1], panel, score, score + Tile,
+                      panel.peaks[owner][0]);
   } else {
     if (keys > Tile)
-      qk<false, true>(scratch.q[0], scratch.q[1], panel, score, score + Tile);
+      qk<false, true>(scratch.q[0], scratch.q[1], panel, score, score + Tile,
+                      panel.peaks[owner][0]);
     else
-      qk<false, false>(scratch.q[0], scratch.q[1], panel, score, score + Tile);
+      qk<false, false>(scratch.q[0], scratch.q[1], panel, score, score + Tile,
+                       panel.peaks[owner][0]);
   }
   const int rows = q0 + q1;
   const int query_end = position + rows / Group;
@@ -672,10 +829,22 @@ void prepare_scores(ComputeStorage& scratch, SoftmaxState& state, Panel& panel,
        slice += SoftmaxKeys) {
     const int subblock = slice / SoftmaxKeys;
     if (softmax(score, state, position, first_key + slice, slice, rows,
-                panel.coefficient[owner][subblock])) {
+                panel.coefficient[owner][subblock],
+                q1 && keys > Tile ? panel.peaks[owner][subblock] : nullptr)) {
       rescale_mask |= 1 << subblock;
     }
     local_keys += SoftmaxKeys;
+  }
+  if (matrix_panel(panel, first_key, rescale_mask, rows)) {
+    // The FP32 denominator is already complete. Compress in place before
+    // publishing the probabilities to the other worker. The running maximum
+    // is updated for increases above 8, so exp(score - max) fits FP16.
+    for (int i = 0; i < local_keys * rows; i += ScoreStride) {
+      auto x = __riscv_vle32_v_f32m4(score + i, ScoreStride);
+      __riscv_vse16_v_f16m2(reinterpret_cast<_Float16*>(score) + i,
+                            __riscv_vfncvt_f_f_w_f16m2(x, ScoreStride),
+                            ScoreStride);
+    }
   }
   panel.pv_keys[owner] = local_keys;
   panel.rescale_mask[owner] = rescale_mask;
@@ -700,11 +869,14 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
   };
   bool valid = true;
   int ordinal = 0;
+  // A single outlier disables the FP16 validation shortcut for this head.
+  bool all_half = true;
   int checked_head = -1;
   int checked_keys = 0;
   for (int i = 0; i < job.count; ++i) {
     const auto& block = job.blocks[i];
     if (checked_head != block.head) {
+      all_half = true;
       checked_head = block.head;
       checked_keys = 0;
     }
@@ -717,9 +889,10 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
     const int q0 = std::min(q_tokens, TokensPerTile) * Group;
     const int q1 = std::max(0, q_tokens - TokensPerTile) * Group;
     const int rows = q0 + q1;
-    const int moved_rows =
-        pipeline ? std::min(std::max(0, rows - 32), HelperPvRows) : 0;
     const int position = block.position + q_offset;
+    // A loader may hold one 128-column FP32 partial in mt0..mt15
+    // across consecutive dense panels. Packing uses only vector registers.
+    int retained = -1;
     SoftmaxState state;
     if (role < 2 && q0) {
       valid &= pack_query(attn, block, q_offset, q0, scratch.q[0]);
@@ -730,6 +903,7 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
     }
     for (int k = 0; k < max_key; k += PanelKeys, ++ordinal) {
       const int keys = std::min(max_key - k, PanelKeys);
+      const bool loader_owns_both = pipeline && k != 0 && rows == 2 * Tile;
       auto& panel = *reinterpret_cast<Panel*>(sram + (2 + ordinal % 2) * Bank);
       auto* score = scores_for(ordinal);
       auto& gate = job.gates[ordinal % 2];
@@ -742,7 +916,9 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
           if (key_begin >= max_key) break;
           const int preparing = ordinal + ahead;
           auto& pack_gate = job.gates[preparing % 2];
-          const int pack_generation = (preparing / 2) * 2;
+          // Both loaders and both score producers release a slot after
+          // their last use. Packing can overlap the next QK and softmax.
+          const int pack_generation = (preparing / 2) * Workers;
           while (__atomic_load_n(&pack_gate.consumed, __ATOMIC_ACQUIRE) !=
                  pack_generation) {
           }
@@ -758,10 +934,12 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
                            : pack_key<false>(attn, block, next_panel, key_begin,
                                              count, job.tiled_kv);
           } else {
-            valid &= check ? pack_value<true>(attn, block, next_panel,
-                                              key_begin, count, job.tiled_kv)
-                           : pack_value<false>(attn, block, next_panel,
-                                               key_begin, count, job.tiled_kv);
+            valid &= (check || !all_half)
+                         ? pack_value<true>(attn, block, next_panel, key_begin,
+                                            count, job.tiled_kv)
+                         : pack_value<false>(attn, block, next_panel, key_begin,
+                                             count, job.tiled_kv);
+            all_half &= next_panel.fp16;
           }
           checked_keys = std::max(checked_keys, key_begin + count);
           __atomic_add_fetch(&pack_gate.packed, 1, __ATOMIC_ACQ_REL);
@@ -772,27 +950,53 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
           }
           const int mask = panel.rescale_mask[owner];
           const int local_keys = panel.pv_keys[owner];
-          pv_panel(scratch, score, panel, owner, k, local_keys, 0, rows,
-                   Width / 2, mask, job.tiled_kv);
-          if (moved_rows) {
-            pv_panel(scratch, score, panel, owner, k, local_keys,
-                     rows - moved_rows, rows, 0, mask, job.tiled_kv);
+          if (matrix_panel(panel, k, mask, rows)) {
+            const int first = retained < 0 ? 0 : retained;
+            const int second = Width / 2 - first;
+            matrix_pv(scratch.partial + first, score,
+                      panel.half_value + first * PanelKeys, local_keys,
+                      retained < 0, true);
+            const bool last = k + PanelKeys >= position + q_tokens;
+            matrix_pv(scratch.partial + second, score,
+                      panel.half_value + second * PanelKeys, local_keys, true,
+                      last);
+            retained = last ? -1 : second;
+          } else {
+            if (retained >= 0) {
+              // A rescale or BF16 fallback consumes both halves from SRAM.
+              store_partial(scratch.partial + retained);
+              retained = -1;
+            }
+            if (loader_owns_both)
+              pv_panel(scratch, score, panel, owner, k, local_keys, 0, rows, 0,
+                       mask, job.tiled_kv);
+            pv_panel(scratch, score, panel, owner, k, local_keys, 0, rows,
+                     Width / 2, mask, job.tiled_kv);
           }
           __atomic_store_n(&pv_gate.done, ordinal + 1, __ATOMIC_RELEASE);
         }
+        __atomic_add_fetch(&gate.consumed, 1, __ATOMIC_ACQ_REL);
       } else {
         while (__atomic_load_n(&gate.packed, __ATOMIC_ACQUIRE) !=
                generation + 2) {
         }
-        if (q0 && k < position + q_tokens) {
+        const bool active = q0 && k < position + q_tokens;
+        if (active) {
           if (!pipeline || k == 0) {
             prepare_scores(scratch, state, panel, score, owner, position, q0,
                            q1, k, keys);
           }
           __atomic_store_n(&pv_gate.ready, ordinal + 1, __ATOMIC_RELEASE);
-          pv_panel(scratch, score, panel, owner, k, panel.pv_keys[owner], 0,
-                   rows - moved_rows, 0, panel.rescale_mask[owner],
-                   job.tiled_kv);
+          // A dense worker can carry either half in matrix registers.
+          // It owns both halves until the end of this query block, including
+          // panels that temporarily fall back to vector PV.
+          if (!loader_owns_both) {
+            pv_panel(scratch, score, panel, owner, k, panel.pv_keys[owner], 0,
+                     rows, 0, panel.rescale_mask[owner], job.tiled_kv);
+          }
+        }
+        __atomic_add_fetch(&gate.consumed, 1, __ATOMIC_ACQ_REL);
+        if (active) {
           const int next_key = k + PanelKeys;
           if (pipeline && next_key < position + q_tokens) {
             // The paired core still uses this panel's probabilities. Prepare
@@ -813,7 +1017,6 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
                  ordinal + 1) {
           }
         }
-        __atomic_add_fetch(&gate.consumed, 1, __ATOMIC_ACQ_REL);
       }
     }
     if (role < 2 && q0) {
@@ -831,6 +1034,17 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
 
 // Measured causal work share for P870 alongside the four PACC devices.
 extern "C" int rvv_pacc_attention_cpu_share() { return 38; }
+
+// Only advertise this split to workers loading the FP16 PV library.
+extern "C" int rvv_pacc_attention_cpu_prefix(int query, int kv) {
+  if (kv < PipelineMinKvTokens) return 0;
+  // Balance dual-K QK and register-resident PV against the P870 prefix.
+  // Leave an even number of 32-token blocks per KV head on the devices.
+  // Three 1152-token pages per step, with 3200 tokens in the 128K tail.
+  if (query == 3456) return 384;
+  if (query == 3200 && kv == 131072) return 384;
+  return 0;
+}
 
 extern "C" int rvv_pacc_attention_cpu_share_for_kv(int kv_tokens) {
   return kv_tokens >= PipelineMinKvTokens ? 37 : rvv_pacc_attention_cpu_share();
@@ -872,7 +1086,8 @@ int submit_pacc_attention(PaccAttentionWorkspace& workspace,
     const int blocks =
         (request.query_tokens + TokensPerBlock - 1) / TokensPerBlock;
     const int tail = request.query_tokens - (blocks - 1) * TokensPerBlock;
-    const bool split_tail = tiled_kv && request.kv_tokens >= PipelineMinKvTokens &&
+    const bool split_tail = tiled_kv &&
+                            request.kv_tokens >= PipelineMinKvTokens &&
                             blocks % 2 && tail >= 2 * TokensPerTile;
     int next = 0;
     for (int h = 0; h < Heads / Group; ++h) {
@@ -884,11 +1099,13 @@ int submit_pacc_attention(PaccAttentionWorkspace& workspace,
         if (split_tail && q + rows == request.query_tokens) {
           const int first =
               (rows + TokensPerTile) / (2 * TokensPerTile) * TokensPerTile;
-          workspace.blocks[next++ % Devices].push_back({h, q, first, prefix + q});
+          workspace.blocks[next++ % Devices].push_back(
+              {h, q, first, prefix + q});
           workspace.blocks[next++ % Devices].push_back(
               {h, q + first, rows - first, prefix + q + first});
         } else {
-          workspace.blocks[next++ % Devices].push_back({h, q, rows, prefix + q});
+          workspace.blocks[next++ % Devices].push_back(
+              {h, q, rows, prefix + q});
         }
       }
     }

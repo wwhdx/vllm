@@ -96,6 +96,10 @@ class PACCAttentionBackend:
         if self.cpu_share_for_kv is not None:
             self.cpu_share_for_kv.argtypes = [ctypes.c_int]
             self.cpu_share_for_kv.restype = ctypes.c_int
+        self.cpu_prefix = getattr(pacc.library, "rvv_pacc_attention_cpu_prefix", None)
+        if self.cpu_prefix is not None:
+            self.cpu_prefix.argtypes = [ctypes.c_int, ctypes.c_int]
+            self.cpu_prefix.restype = ctypes.c_int
         self.packed_query_share = 0
         packed_share = getattr(
             pacc.library, "rvv_pacc_attention_cpu_share_with_packed_query", None
@@ -157,6 +161,12 @@ class PACCAttentionBackend:
                 or work[request] < 1024 * 1025
             ):
                 continue
+            if self.tiled_kv and self.cpu_prefix is not None and len(lengths) == 1:
+                prefix = self.cpu_prefix(query_tokens, kv_tokens)
+                if 0 < prefix < query_tokens and prefix % _KV_ALIGNMENT == 0:
+                    plan = self._split(metadata, offsets, lengths, request, prefix)
+                    if plan is not None:
+                        return plan
             use_packed_split = (
                 0 < self.packed_query_share < _WORK_SHARE_SCALE
                 and len(lengths) == 1
