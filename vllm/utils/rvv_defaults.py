@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Decode defaults for the bundled single-worker Qwen3.6 BF16 backend."""
+"""Runtime defaults for the bundled single-worker Qwen3.6 BF16 backend."""
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 
 def rvv_enabled(name: str, default: bool) -> bool:
@@ -14,6 +15,19 @@ def rvv_enabled(name: str, default: bool) -> bool:
     if value not in ("0", "1"):
         raise ValueError(f"{name} must be 0 or 1, got {value!r}")
     return value == "1"
+
+
+def pacc_enabled(library: Path, *, optimized: bool) -> bool:
+    """Auto-select the bundled accelerator on EVB2. Explicit requests fail
+    in the backend if the library or device access is unavailable.
+    """
+    if "RVV_PACC" in os.environ:
+        return rvv_enabled("RVV_PACC", False)
+    return (
+        optimized
+        and library.is_file()
+        and all(Path(f"/dev/pacc{i}").is_char_device() for i in range(4))
+    )
 
 
 @dataclass(frozen=True)

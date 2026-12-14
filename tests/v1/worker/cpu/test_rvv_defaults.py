@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from vllm.utils.rvv_defaults import RVVDefaults, rvv_enabled
+from vllm.utils.rvv_defaults import RVVDefaults, pacc_enabled, rvv_enabled
 
 
 class TestRVVDefaults(unittest.TestCase):
@@ -26,6 +26,24 @@ class TestRVVDefaults(unittest.TestCase):
         self.assertFalse(any(vars(self.resolve(optimized=False)).values()))
         os.environ["RVV_LM_HEAD_GREEDY"] = "1"
         self.assertTrue(self.resolve(optimized=False).greedy)
+
+    @patch("pathlib.Path.is_char_device")
+    def test_pacc_default(self, device):
+        device.return_value = True
+        self.library.is_file.return_value = True
+        self.assertTrue(pacc_enabled(self.library, optimized=True))
+        self.assertFalse(pacc_enabled(self.library, optimized=False))
+        device.side_effect = [True, True, True, False]
+        self.assertFalse(pacc_enabled(self.library, optimized=True))
+        self.library.is_file.return_value = False
+        self.assertFalse(pacc_enabled(self.library, optimized=True))
+        os.environ["RVV_PACC"] = "1"
+        self.assertTrue(pacc_enabled(self.library, optimized=False))
+        os.environ["RVV_PACC"] = "0"
+        self.assertFalse(pacc_enabled(self.library, optimized=True))
+        os.environ["RVV_PACC"] = "yes"
+        with self.assertRaisesRegex(ValueError, "RVV_PACC"):
+            pacc_enabled(self.library, optimized=True)
 
     def test_previous_server_profile(self):
         defaults = self.resolve()

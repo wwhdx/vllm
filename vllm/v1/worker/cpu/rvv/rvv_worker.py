@@ -10,7 +10,7 @@ from time import perf_counter_ns
 from typing import TYPE_CHECKING, cast
 
 from vllm.logger import init_logger
-from vllm.utils.rvv_defaults import RVVDefaults
+from vllm.utils.rvv_defaults import RVVDefaults, pacc_enabled, rvv_enabled
 from vllm.utils.rvv_qwen36 import (
     bundled_qwen36_library_paths,
     supports_qwen36_rvv_hardware,
@@ -77,16 +77,17 @@ class RVVCPUWorker(CPUWorker):
         state_dtype = cache.mamba_ssm_cache_dtype
         if state_dtype == "auto":
             state_dtype = cache.mamba_cache_dtype
+        optimized = (
+            default_kernel == "1"
+            and not load_dummy_weights
+            and config.parallel_config.world_size_across_dp == 1
+            and config.speculative_config is None
+            and config.kv_transfer_config is None
+            and config.lora_config is None
+        )
         options = RVVDefaults.resolve(
             library,
-            optimized=(
-                default_kernel == "1"
-                and not load_dummy_weights
-                and config.parallel_config.world_size_across_dp == 1
-                and config.speculative_config is None
-                and config.kv_transfer_config is None
-                and config.lora_config is None
-            ),
+            optimized=optimized,
             fp32_state=state_dtype == "float32",
             aligned=cache.mamba_cache_mode == "align",
         )
@@ -108,7 +109,13 @@ class RVVCPUWorker(CPUWorker):
         self._rvv_calls.clear()
         with ExitStack() as runtime_hooks:
             pacc = None
-            if os.environ.get("RVV_PACC") == "1":
+            path = Path(
+                os.environ.get(
+                    "RVV_PACC_LIBRARY",
+                    str(bundled_library.with_name("rvv_qwen36_pacc.so")),
+                )
+            )
+            if pacc_enabled(path, optimized=optimized):
                 from .rvv_pacc_backend import PACCLinearBackend
 
                 if not supports_qwen36_rvv_model(self.model_config):
@@ -117,12 +124,6 @@ class RVVCPUWorker(CPUWorker):
                     )
                 if self.vllm_config.parallel_config.world_size_across_dp != 1:
                     raise ValueError("The PACC backend requires a single worker")
-                path = Path(
-                    os.environ.get(
-                        "RVV_PACC_LIBRARY",
-                        str(bundled_library.with_name("rvv_qwen36_pacc.so")),
-                    )
-                )
                 pacc = PACCLinearBackend(
                     path,
                     self._rvv_calls,
@@ -279,7 +280,7 @@ class RVVCPUWorker(CPUWorker):
                         bounded_moe,
                     )
                 )
-            if pacc is not None and os.environ.get("RVV_PACC_ATTN") == "1":
+            if pacc is not None and rvv_enabled("RVV_PACC_ATTN", True):
                 from .rvv_pacc_attention import pacc_attention_dispatch
 
                 runtime_hooks.enter_context(
