@@ -97,7 +97,8 @@ static int gdn_decode_layer(
     long conv_slot_stride, long channel_stride, long time_stride,
     long state_slot_stride, long fp32_norm, long batch, float epsilon,
     const rvv_gdn_projection_codec* projections,
-    const RvvGdnDecodeCheckpoint* checkpoint) {
+    const RvvGdnDecodeCheckpoint* checkpoint,
+    const int32_t* checkpoint_slots) {
   if (batch < 1 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
   if (batch > RVV_DECODE_STACK_ROWS &&
       (hidden != 2048 || heads != 16 || value_heads != 32 || width != 128)) {
@@ -196,7 +197,8 @@ static int gdn_decode_layer(
             rvv_gdn_conv_decode_pair_tile_bf16(
                 projected + seq * projected_dim + col, conv_weight + 4 * col,
                 conv_cache + slots[seq] * conv_slot_stride + col * channel_stride,
-                checkpoint->conv + seq * checkpoint->conv_stride + col * channel_stride,
+                checkpoint->conv + checkpoint_slots[seq] * checkpoint->conv_stride +
+                    col * channel_stride,
                 requests * projected_dim, channel_stride, time_stride, vl);
           }
           continue;
@@ -245,7 +247,8 @@ static int gdn_decode_layer(
               value + requests * projected_dim, ba_row[value_heads + head],
               ba_row[head], ba1[value_heads + head], ba1[head], a_log[head],
               dt_bias[head], state + head_offset,
-              checkpoint->state + seq * checkpoint->state_stride + head_offset,
+              checkpoint->state + checkpoint_slots[seq] * checkpoint->state_stride +
+                  head_offset,
               core, core1, scale, blocked_state);
           rvv_gdn_rms_norm_silu_head_bf16(
               core1, z + requests * projected_dim, norm_weight, silu,
@@ -312,11 +315,11 @@ int rvv_gdn_decode_layer_bf16(
       out_weight, silu, conv_cache, state_cache, slots, output, hidden, heads,
       value_heads, width, slot_count, conv_slot_stride, channel_stride,
       time_stride, state_slot_stride, fp32_norm, batch, epsilon, projections,
-      NULL);
+      NULL, NULL);
 }
 
 #if defined(RVV_TARGET_EVB2) && defined(__riscv_zvbb)
-int rvv_gdn_decode_pair_bf16(
+static int gdn_decode_pair(
     const __bf16* x, const __bf16* qkvz_weight, const __bf16* ba_weight,
     const __bf16* conv_weight, const float* a_log, const __bf16* dt_bias,
     const void* norm_weight, const __bf16* out_weight, const float* silu,
@@ -325,7 +328,7 @@ int rvv_gdn_decode_pair_bf16(
     long conv_slot_stride, long channel_stride, long time_stride,
     long state_slot_stride, long fp32_norm, long requests, float epsilon,
     const rvv_gdn_projection_codec* projections,
-    const RvvGdnDecodeCheckpoint* checkpoint) {
+    const RvvGdnDecodeCheckpoint* checkpoint, const int32_t* checkpoint_slots) {
   const bool conv_layout = (channel_stride == 1 && time_stride == 8192) ||
                            (channel_stride == 3 && time_stride == 1);
   if (requests < 1 || requests > 8 || hidden != 2048 || heads != 16 ||
@@ -342,7 +345,56 @@ int rvv_gdn_decode_pair_bf16(
       out_weight, silu, conv_cache, state_cache, slots, output, hidden, heads,
       value_heads, width, slot_count, conv_slot_stride, channel_stride,
       time_stride, state_slot_stride, fp32_norm, 2 * requests, epsilon,
-      projections, checkpoint);
+      projections, checkpoint, checkpoint_slots);
+}
+
+int rvv_gdn_decode_pair_bf16(
+    const __bf16* x, const __bf16* qkvz_weight, const __bf16* ba_weight,
+    const __bf16* conv_weight, const float* a_log, const __bf16* dt_bias,
+    const void* norm_weight, const __bf16* out_weight, const float* silu,
+    __bf16* conv_cache, float* state_cache, const int32_t* slots, __bf16* output,
+    long hidden, long heads, long value_heads, long width, long slot_count,
+    long conv_slot_stride, long channel_stride, long time_stride,
+    long state_slot_stride, long fp32_norm, long requests, float epsilon,
+    const rvv_gdn_projection_codec* projections,
+    const RvvGdnDecodeCheckpoint* checkpoint) {
+  static const int32_t rows[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  return gdn_decode_pair(
+      x, qkvz_weight, ba_weight, conv_weight, a_log, dt_bias, norm_weight,
+      out_weight, silu, conv_cache, state_cache, slots, output, hidden, heads,
+      value_heads, width, slot_count, conv_slot_stride, channel_stride,
+      time_stride, state_slot_stride, fp32_norm, requests, epsilon, projections,
+      checkpoint, rows);
+}
+
+int rvv_gdn_decode_pair_slots_bf16(
+    const __bf16* x, const __bf16* qkvz_weight, const __bf16* ba_weight,
+    const __bf16* conv_weight, const float* a_log, const __bf16* dt_bias,
+    const void* norm_weight, const __bf16* out_weight, const float* silu,
+    __bf16* conv_cache, float* state_cache, const int32_t* slots, __bf16* output,
+    long hidden, long heads, long value_heads, long width, long slot_count,
+    long conv_slot_stride, long channel_stride, long time_stride,
+    long state_slot_stride, long fp32_norm, long requests, float epsilon,
+    const rvv_gdn_projection_codec* projections, const int32_t* first_slots) {
+  if (requests < 1 || requests > 8 || slots == NULL || first_slots == NULL) {
+    return 0;
+  }
+  for (long i = 0; i < requests; ++i) {
+    const int32_t slot = first_slots[i];
+    if (slot <= 0 || slot >= slot_count) return 0;
+    for (long j = 0; j < requests; ++j) {
+      if (slot == slots[j] || (j < i && slot == first_slots[j])) return 0;
+    }
+  }
+  const RvvGdnDecodeCheckpoint checkpoint = {
+      conv_cache, state_cache, conv_slot_stride, state_slot_stride,
+  };
+  return gdn_decode_pair(
+      x, qkvz_weight, ba_weight, conv_weight, a_log, dt_bias, norm_weight,
+      out_weight, silu, conv_cache, state_cache, slots, output, hidden, heads,
+      value_heads, width, slot_count, conv_slot_stride, channel_stride,
+      time_stride, state_slot_stride, fp32_norm, requests, epsilon, projections,
+      &checkpoint, first_slots);
 }
 #endif
 
