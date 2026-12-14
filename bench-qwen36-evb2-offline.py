@@ -10,7 +10,7 @@ import random
 import sys
 from functools import partial
 from pathlib import Path
-from statistics import median
+from statistics import mean, median, stdev
 from time import perf_counter
 from typing import NamedTuple
 
@@ -30,6 +30,138 @@ class Case(NamedTuple):
     output_tokens: int
 
 
+class PhaseCase(NamedTuple):
+    requests: int
+    pp: int
+    tg: int
+    test: str
+
+    @property
+    def input_tokens(self):
+        # A cold TG run starts with a single input token at position zero.
+        return max(1, self.pp)
+
+    @property
+    def output_tokens(self):
+        # A nonempty prompt produces a seed output before the TG timer.
+        return self.tg + int(self.pp > 0)
+
+
+def phase_cases(args, parser):
+    if args.requests is not None or args.logprobs is not None:
+        parser.error("phase benchmarks use -npl for concurrency and no logprobs")
+    single_options = any(
+        v is not None for v in (args.prefill, args.decode, args.depth, args.pg)
+    )
+    batch_options = any(v is not None for v in (args.npp, args.ntg, args.npl))
+    if args.llama_bench and batch_options:
+        parser.error("-npp/-ntg/-npl require --llama-batched-bench")
+    if args.llama_batched_bench and single_options:
+        parser.error("use -npp/-ntg/-npl with --llama-batched-bench")
+    if (args.case or args.context_matrix) and (single_options or batch_options):
+        parser.error("use either --case/--context-matrix or explicit length lists")
+    if args.case:
+        cases = [
+            PhaseCase(*case, "pg" if args.llama_bench else "batch")
+            for case in args.case
+        ]
+    elif args.llama_batched_bench or args.context_matrix:
+        sizes = args.npp or (CONTEXT_INPUTS if args.context_matrix else (512,))
+        gens = args.ntg or ((CONTEXT_OUTPUT,) if args.context_matrix else (128,))
+        widths = args.npl or (CONTEXT_CONCURRENCIES if args.context_matrix else (1,))
+        cases = [
+            PhaseCase(c, p, g, "pg" if args.llama_bench else "batch")
+            for p in sizes
+            for g in gens
+            for c in widths
+            if not args.llama_bench or c == 1
+        ]
+    elif args.pg is not None:
+        if (
+            len(args.pg) != 2
+            or any(args.prefill or ())
+            or any(args.decode or ())
+            or args.depth is not None
+        ):
+            parser.error("use -pg PP,TG alone")
+        cases = [PhaseCase(1, *args.pg, "pg")]
+    else:
+        prompts = args.prefill or ((0,) if args.depth is not None else (512,))
+        gens = args.decode or (128,)
+        if min(*prompts, *gens, args.depth or 0) < 0:
+            parser.error("lengths cannot be negative")
+        if args.depth and any(prompts):
+            parser.error("-d sets the prior context for TG only. Use -p 0")
+        cases = [PhaseCase(1, p, 0, "pp") for p in prompts if p]
+        cases += [PhaseCase(1, args.depth or 0, g, "tg") for g in gens if g]
+
+    if not cases:
+        parser.error("select at least one PP or TG workload")
+    for case in cases:
+        if args.llama_bench and case.requests != 1:
+            parser.error("--llama-bench is single sequence")
+        if not 1 <= case.requests <= MAX_REQUESTS:
+            parser.error(f"parallel sequences must be between 1 and {MAX_REQUESTS}")
+        if case.pp < 0 or case.tg < 0 or (case.test != "tg" and not case.pp):
+            parser.error("expected a positive prompt and nonnegative TG length")
+        if case.requests > args.max_num_scheduled_tokens:
+            parser.error("token budget cannot run all lanes in one step")
+        if case.input_tokens + case.output_tokens > args.max_model_len:
+            parser.error("allow room for PP + TG + one seed token in --max-model-len")
+    return cases
+
+
+def phase_metrics(case, steps):
+    """Use synchronized engine iterations, never prorate a mixed step."""
+    pp_ms = tg_ms = 0.0
+    pp_count = tg_steps = 0
+    for step in steps:
+        ms = step.elapsed_ms
+        if not 0 < ms < float("inf"):
+            raise RuntimeError("Missing or invalid step time")
+        if step.num_ctx_tokens:
+            if tg_steps or step.num_generation_tokens or step.num_generation_requests:
+                raise RuntimeError("Prefill and decode were not isolated")
+            if case.pp:
+                pp_ms += ms
+                pp_count += step.num_ctx_tokens
+            elif step.num_ctx_tokens == 1 and case.requests == 1:
+                tg_ms += ms
+                tg_steps += 1
+            else:
+                raise RuntimeError("Invalid cold TG seed step")
+        else:
+            if not (
+                step.num_generation_requests
+                == step.num_generation_tokens
+                == case.requests
+            ):
+                raise RuntimeError("Decode did not run at full width")
+            tg_ms += ms
+            tg_steps += 1
+    if pp_count != case.pp * case.requests or tg_steps != case.tg:
+        raise RuntimeError("Phase token counts do not match the requested shape")
+    # -d preloads KV outside the timed TG window.
+    depth = case.pp if case.test == "tg" else 0
+    if depth:
+        pp_count = 0
+        pp_ms = 0.0
+    tg_count = case.requests * case.tg
+    return {
+        "test": case.test,
+        "pp": case.pp - depth,
+        "tg": case.tg,
+        "pl": case.requests,
+        "depth": depth,
+        "t_pp": pp_ms / 1000,
+        "t_tg": tg_ms / 1000,
+        "t": (pp_ms + tg_ms) / 1000,
+        "speed_pp": pp_count * 1000 / pp_ms if pp_ms else None,
+        "speed_tg": tg_count * 1000 / tg_ms if tg_ms else None,
+        "speed": (pp_count + tg_count) * 1000 / (pp_ms + tg_ms),
+    }
+
+
 def lengths(value):
     try:
         return tuple(int(token) for token in value.split(","))
@@ -46,6 +178,27 @@ def case_spec(value):
 
 def parse_cases():
     parser = argparse.ArgumentParser(description="EVB2 offline benchmark")
+    phase = parser.add_mutually_exclusive_group()
+    phase.add_argument(
+        "--llama-bench",
+        action="store_true",
+        help="single-sequence -p PP and -n TG tests (0 disables), or -pg PP,TG",
+    )
+    phase.add_argument(
+        "--llama-batched-bench",
+        "--llama-batch-bench",
+        action="store_true",
+        help="finish all prompts before full-width decode; --case means PL,PP,TG",
+    )
+    parser.add_argument(
+        "-d", "--depth", type=int, help="untimed prior context for single-sequence TG"
+    )
+    parser.add_argument(
+        "-pg", type=lengths, metavar="PP,TG", help="combined single-sequence test"
+    )
+    parser.add_argument("-npp", type=lengths, help="batched prompt lengths")
+    parser.add_argument("-ntg", type=lengths, help="batched decode step counts")
+    parser.add_argument("-npl", type=lengths, help="parallel sequence counts")
     parser.add_argument(
         "--case",
         action="append",
@@ -64,14 +217,15 @@ def parse_cases():
         "--prefill",
         type=lengths,
         metavar="TOKENS",
-        help="comma-separated prefill lengths (default 128,512)",
+        help="prefill lengths (default 128,512 or 512 for --llama-bench)",
     )
     parser.add_argument(
         "-n",
         "--decode",
         type=lengths,
         metavar="TOKENS",
-        help="comma-separated output lengths after a 512-token prompt (default 32,128)",
+        help="output lengths after 512 tokens (default 32,128), "
+        "or independent TG lengths for --llama-bench (default 128)",
     )
     parser.add_argument(
         "--requests",
@@ -79,7 +233,9 @@ def parse_cases():
         choices=range(1, MAX_REQUESTS + 1),
         help="requests per case for -p/-n (default 4)",
     )
-    parser.add_argument("--repeats", type=int, default=1, help="timed trials per case")
+    parser.add_argument(
+        "-r", "--repeats", type=int, default=1, help="timed trials per case"
+    )
     parser.add_argument("--greedy", action="store_true", help="use greedy sampling")
     parser.add_argument("--logprobs", type=int, help="record top log probabilities")
     parser.add_argument(
@@ -110,10 +266,23 @@ def parse_cases():
         parser.error("--repeats must be positive")
     if args.logprobs is not None and args.logprobs < 0:
         parser.error("--logprobs must be nonnegative")
-    matrix = args.context_matrix
+    if (
+        args.output_json
+        and args.output_jsonl
+        and args.output_json.resolve() == args.output_jsonl.resolve()
+    ):
+        parser.error("--output-json and --output-jsonl require different paths")
+    args.phase_bench = args.llama_bench or args.llama_batched_bench
+    if not args.phase_bench and any(
+        v is not None for v in (args.depth, args.pg, args.npp, args.ntg, args.npl)
+    ):
+        parser.error("select --llama-bench or --llama-batched-bench")
+    matrix = args.context_matrix or args.phase_bench
     if args.max_model_len is None:
         args.max_model_len = (
-            CONTEXT_INPUTS[-1] + CONTEXT_OUTPUT if matrix else MAX_MODEL_LEN
+            CONTEXT_INPUTS[-1] + CONTEXT_OUTPUT + int(args.phase_bench)
+            if matrix
+            else MAX_MODEL_LEN
         )
     if args.kv_cache_mib is None:
         args.kv_cache_mib = 16384 if matrix else 4096
@@ -130,18 +299,18 @@ def parse_cases():
         1 <= args.max_num_scheduled_tokens <= args.max_num_batched_tokens
     ):
         parser.error("--max-num-scheduled-tokens must be within the batch buffer size")
+    if args.phase_bench:
+        cases = phase_cases(args, parser)
+        # Reuse the matrix's deterministic input IDs and atomic group admission.
+        args.context_matrix = True
+        args.greedy = True
+        return cases, args
     if (args.case or matrix) and any(
         value is not None for value in (args.prefill, args.decode, args.requests)
     ):
         parser.error(
             "--case and --context-matrix cannot be combined with -p, -n, or --requests"
         )
-    if (
-        args.output_json
-        and args.output_jsonl
-        and args.output_json.resolve() == args.output_jsonl.resolve()
-    ):
-        parser.error("--output-json and --output-jsonl require different paths")
     if args.case:
         cases = args.case
     elif matrix:
@@ -306,9 +475,10 @@ def print_context_matrix(records):
 
 
 def run_benchmark(cases, args, journal):
-    measure_pacc = (
-        args.output_json is not None or journal is not None
-    ) and os.environ.get("RVV_PACC") == "1"
+    measure_pacc = (args.output_json is not None or journal is not None) and (
+        os.environ.get("RVV_PACC") == "1"
+        or (args.worker_cls == RVV_WORKER and os.environ.get("RVV_PACC") != "0")
+    )
 
     from vllm import EngineArgs, LLMEngine, SamplingParams
     from vllm.benchmarks.datasets import RandomDataset
@@ -342,6 +512,11 @@ def run_benchmark(cases, args, journal):
         runtime.update(worker_cls=args.worker_cls, enforce_eager=True)
     if args.context_matrix:
         runtime.update(enforce_eager=True, async_scheduling=False)
+    if args.phase_bench:
+        # The launcher uses -P. Expose only the benchmark plugin to spawned
+        # engine processes, keeping vLLM itself in the deployed wheel.
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "benchmarks" / "evb2"))
+        runtime["scheduler_cls"] = "evb2_bench_scheduler.PhaseScheduler"
     max_requests = max(case.requests for case in cases)
     if args.context_matrix:
         max_requests = max(max_requests, max(CONTEXT_CONCURRENCIES))
@@ -469,7 +644,7 @@ def run_benchmark(cases, args, journal):
             ],
             "token_ids": list(token_ids.values()),
         }
-        if args.context_matrix:
+        if args.context_matrix and not args.phase_bench:
             result["metrics"] = stream_metrics(
                 case,
                 start,
@@ -507,6 +682,9 @@ def run_benchmark(cases, args, journal):
             f"{case.requests} requests, {case.input_tokens} input, "
             f"{case.output_tokens} output"
         )
+        if args.phase_bench:
+            shape = f"{case.test} PL={case.requests} input={case.pp} TG={case.tg}"
+        phase_trials = []
         for repeat in range(1, args.repeats + 1):
             trial = shape if args.repeats == 1 else f"{shape}, trial {repeat}"
             print(f"Running case with {trial}", file=sys.stderr, flush=True)
@@ -526,25 +704,47 @@ def run_benchmark(cases, args, journal):
                     }
                     for previous, current in zip(before, after, strict=True)
                 ]
-            summaries.extend(summarize_case(case, trial, iterations))
-            wall = result["wall_seconds"]
-            output_rate = case.requests * case.output_tokens / wall
-            summaries.append(
-                f"End to end {output_rate:.2f} output tok/s ({trial}, {wall:.3f} s)"
-            )
-            record = {**case._asdict(), "trial": repeat, **result}
+            if args.phase_bench:
+                result["phases"] = phase_metrics(case, iterations)
+                phase_trials.append(result["phases"])
+            else:
+                summaries.extend(summarize_case(case, trial, iterations))
+                wall = result["wall_seconds"]
+                output_rate = case.requests * case.output_tokens / wall
+                summaries.append(
+                    f"End to end {output_rate:.2f} output tok/s ({trial}, {wall:.3f} s)"
+                )
+            record = {
+                "requests": case.requests,
+                "input_tokens": case.input_tokens,
+                "output_tokens": case.output_tokens,
+                "trial": repeat,
+                **result,
+            }
             if journal is not None:
                 line = json.dumps(record, separators=(",", ":"))
                 print(line, file=journal, flush=True)
             if args.context_matrix:
-                print(f"Completed {trial} {json.dumps(result['metrics'])}", flush=True)
+                stats = result["phases" if args.phase_bench else "metrics"]
+                print(f"Completed {trial} {json.dumps(stats)}", flush=True)
             records.append(record)
+        if phase_trials:
+            for field in ("speed_pp", "speed_tg", "speed"):
+                values = [
+                    trial[field] for trial in phase_trials if trial[field] is not None
+                ]
+                if not values:
+                    continue
+                deviation = stdev(values) if len(values) > 1 else 0
+                summaries.append(
+                    f"{shape} {field} = {mean(values):.2f} ± {deviation:.2f} tok/s"
+                )
 
     if args.output_json is not None:
         args.output_json.write_text(json.dumps(records, indent=2) + "\n")
     for summary in summaries:
         print(summary)
-    if args.context_matrix:
+    if args.context_matrix and not args.phase_bench:
         print_context_matrix(records)
 
 
