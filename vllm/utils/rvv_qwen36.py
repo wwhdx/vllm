@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ctypes
+import os
 import platform
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -63,4 +64,16 @@ def supports_qwen36_rvv_model(model: "ModelConfig") -> bool:
         and text.linear_num_key_heads == 16
         and text.linear_num_value_heads == 32
         and text.linear_conv_kernel_dim == 4
+    )
+
+
+def bundled_qwen36_available(model: "ModelConfig") -> bool:
+    library, router = bundled_qwen36_library_paths()
+    return (
+        supports_qwen36_rvv_model(model)
+        and library.is_file()
+        and router.is_file()
+        and "RVV_CPU_LIBRARY" not in os.environ
+        and "RVV_MOE_ROUTER_LIBRARY" not in os.environ
+        and supports_qwen36_rvv_hardware(library)
     )

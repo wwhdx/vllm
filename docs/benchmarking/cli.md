@@ -889,6 +889,28 @@ Total num output tokens:  1500
 
 #### EVB2 Prefill and Decode Throughput
 
+The bundled RVV worker selects the same CPU optimizations for serving, offline
+benchmarks and Python inference on a compatible single-worker EVB2 Qwen3.6 BF16
+deployment. Leave the following variables unset for automatic selection.
+Set a flag to `0` to disable it or `1` to request it explicitly before startup.
+
+| Feature | Environment variables |
+| --- | --- |
+| Fused decoder and MoE weights | `RVV_DECODER_LAYER`, `RVV_PACKED_GATE_CODEC`, `RVV_PACKED_DOWN_CODEC` |
+| Local expert mappings | `RVV_MMAP_EXPERTS` |
+| FP32 blocked recurrent state and aligned checkpoints | `RVV_GDN_BLOCKED_STATE`, `RVV_GDN_PREFILL_CHECKPOINT` |
+| Fused decoder projections | `RVV_GDN_PROJECTION_CODEC`, `RVV_ATTN_PROJECTION_CODEC` |
+| Vocabulary projection and greedy selection | `RVV_LM_HEAD_CODEC`, `RVV_LM_HEAD_GREEDY` |
+| Chunked prefill and prefix caching | `RVV_HYBRID_CACHE_PROBE` |
+
+The engine resolves hybrid caching before worker initialization. Both cache
+features must be enabled. Disabling blocked state also disables automatic
+checkpoints. Disabling decoder fusion skips both automatic projection codecs.
+Custom CPU libraries and routers retain explicit opt-in behavior.
+PACC and dual checkpoints remain opt-in. Check the `RVV runtime` startup
+log for the allocated weight bytes and enabled paths before comparing runs.
+Eligible requests use the greedy layout only when sampling permits it.
+
 For EVB2 performance reports, give **prefill input throughput** and **decode
 output throughput** first. Include the input and output token counts per
 request, concurrency, and whether the workload hit the prefix cache.

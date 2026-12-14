@@ -7,8 +7,10 @@ import os
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from time import perf_counter_ns
+from typing import TYPE_CHECKING, cast
 
 from vllm.logger import init_logger
+from vllm.utils.rvv_defaults import RVVDefaults
 from vllm.utils.rvv_qwen36 import (
     bundled_qwen36_library_paths,
     supports_qwen36_rvv_hardware,
@@ -31,6 +33,9 @@ from .rvv_mmap_experts import mmap_expert_weights
 from .rvv_moe_backend import moe_decode_dispatch, moe_dispatch
 from .rvv_rope_backend import rope_dispatch
 from .rvv_sampling_backend import sampling_dispatch
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.cpu.standalone_model_runner import StandaloneCPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -56,10 +61,6 @@ class RVVCPUWorker(CPUWorker):
         library = load_library(
             bundled_library if library_override is None else Path(library_override)
         )
-        fuse_decoder = os.environ.get("RVV_DECODER_LAYER") == "1"
-        compact_gate = os.environ.get("RVV_PACKED_GATE_CODEC") == "1"
-        compact_down = os.environ.get("RVV_PACKED_DOWN_CODEC") == "1"
-        compact_moe = compact_gate or compact_down
         router_path = os.environ.get("RVV_MOE_ROUTER_LIBRARY")
         use_bundled_router = router_path is None and bundled_router.is_file()
         if use_bundled_router:
@@ -71,14 +72,30 @@ class RVVCPUWorker(CPUWorker):
             and supports_qwen36_rvv_model(self.model_config)
             else "0"
         )
-        blocked_state = os.environ.get("RVV_GDN_BLOCKED_STATE") == "1"
-        prefill_checkpoints = os.environ.get("RVV_GDN_PREFILL_CHECKPOINT") == "1"
-        if prefill_checkpoints and (
-            not blocked_state or not hasattr(library, "rvv_gdn_recurrent_bf16")
-        ):
-            raise ValueError(
-                "RVV GDN prefill checkpoints require blocked RVV GDN state"
-            )
+        config = self.vllm_config
+        cache = config.cache_config
+        state_dtype = cache.mamba_ssm_cache_dtype
+        if state_dtype == "auto":
+            state_dtype = cache.mamba_cache_dtype
+        options = RVVDefaults.resolve(
+            library,
+            optimized=(
+                default_kernel == "1"
+                and not load_dummy_weights
+                and config.parallel_config.world_size_across_dp == 1
+                and config.speculative_config is None
+                and config.kv_transfer_config is None
+                and config.lora_config is None
+            ),
+            fp32_state=state_dtype == "float32",
+            aligned=cache.mamba_cache_mode == "align",
+        )
+        fuse_decoder = options.decoder
+        compact_gate = options.gate
+        compact_down = options.down
+        compact_moe = compact_gate or compact_down
+        blocked_state = options.blocked
+        prefill_checkpoints = options.checkpoints
         if fuse_decoder and not router_path:
             raise ValueError("RVV_DECODER_LAYER requires RVV_MOE_ROUTER_LIBRARY")
         scheduler = self.vllm_config.scheduler_config
@@ -142,7 +159,9 @@ class RVVCPUWorker(CPUWorker):
                 runtime_hooks.enter_context(codec.prepare_weights())
             runtime_hooks.enter_context(sampling_dispatch(self._rvv_calls))
             (
-                fused_moe_prefill, retained_routed, retained_bounds,
+                fused_moe_prefill,
+                retained_routed,
+                retained_bounds,
             ) = runtime_hooks.enter_context(
                 moe_dispatch(
                     library,
@@ -203,12 +222,8 @@ class RVVCPUWorker(CPUWorker):
                         gdn_bindings,
                         moe_bindings,
                         codec=codec,
-                        projection_codec=os.environ.get("RVV_GDN_PROJECTION_CODEC")
-                        == "1",
-                        attention_projection_codec=os.environ.get(
-                            "RVV_ATTN_PROJECTION_CODEC"
-                        )
-                        == "1",
+                        projection_codec=options.gdn_projection,
+                        attention_projection_codec=options.attn_projection,
                     )
                 )
             if os.environ.get("RVV_ROPE", default_kernel) == "1":
@@ -218,7 +233,7 @@ class RVVCPUWorker(CPUWorker):
                     library,
                     self._rvv_calls,
                     bf16_gemv=True,
-                    lm_head_codec=os.environ.get("RVV_LM_HEAD_CODEC") == "1",
+                    lm_head_codec=options.lm_codec,
                     pacc=pacc,
                 ),
                 rms_norm_dispatch(library, self._rvv_calls),
@@ -226,7 +241,7 @@ class RVVCPUWorker(CPUWorker):
                 if prefill_checkpoints
                 else nullcontext(),
                 mmap_expert_weights(self.vllm_config, self._rvv_calls)
-                if not load_dummy_weights and os.environ.get("RVV_MMAP_EXPERTS") == "1"
+                if not load_dummy_weights and options.mmap
                 else nullcontext(),
             ):
                 super().load_model(load_dummy_weights=load_dummy_weights)
@@ -242,7 +257,7 @@ class RVVCPUWorker(CPUWorker):
                     )
             if (
                 not load_dummy_weights
-                and os.environ.get("RVV_LM_HEAD_GREEDY") == "1"
+                and options.greedy
                 and supports_qwen36_rvv_model(self.model_config)
             ):
                 from .rvv_lm_head_greedy import greedy_lm_head_dispatch
@@ -257,7 +272,10 @@ class RVVCPUWorker(CPUWorker):
 
                 runtime_hooks.enter_context(
                     final_prefill_dispatch(
-                        self.model_runner, library, self._rvv_calls, retained_moe,
+                        self.model_runner,
+                        library,
+                        self._rvv_calls,
+                        retained_moe,
                         bounded_moe,
                     )
                 )
@@ -269,12 +287,26 @@ class RVVCPUWorker(CPUWorker):
                 )
             self._rvv_hooks = runtime_hooks.pop_all()
             self._rvv_gdn_state = gdn_state
+        calls = self._rvv_calls
         logger.info(
-            "RVV worker loaded the model with %d packed MoE layers",
-            self._rvv_calls.get("rvv_moe_packed_layers", 0),
+            "RVV runtime: decoder=%s packed_layers=%d gate=%d down=%d "
+            "blocked_state=%s checkpoints=%s prefix_cache=%s mmap_tensors=%d "
+            "GDN_projection_bytes=%d attention_projection_bytes=%d "
+            "LM_codec_bytes=%d greedy_bytes=%d PACC=%s",
+            fuse_decoder,
+            calls.get("rvv_moe_packed_layers", 0),
+            calls.get("rvv_compact_packed_gate_layers", 0),
+            calls.get("rvv_compact_packed_down_layers", 0),
+            blocked_state,
+            prefill_checkpoints,
+            cache.enable_prefix_caching,
+            calls.get("rvv_mmap_expert_tensors", 0),
+            calls.get("rvv_gdn_projection_codec_bytes", 0),
+            calls.get("rvv_attn_projection_codec_bytes", 0),
+            calls.get("rvv_lm_head_codec_bytes", 0),
+            calls.get("rvv_lm_head_greedy_bytes", 0),
+            pacc is not None,
         )
-        if self._rvv_gdn_state is not nullcontext:
-            logger.info("RVV worker uses blocked FP32 GDN state")
         if pacc is not None:
             logger.info(
                 "PACC packed BF16 projection weights: %d bytes",
@@ -319,20 +351,25 @@ class RVVCPUWorker(CPUWorker):
         supports = getattr(self.model_runner, "supports_layered_prefill", None)
         return supports is not None and supports()
 
+    @property
+    def _layered_runner(self) -> "StandaloneCPUModelRunner":
+        # Only the standalone runner advertises layered prefill support.
+        return cast("StandaloneCPUModelRunner", self.model_runner)
+
     def start_layered_prefill(self, scheduler_output, budget_ns: int) -> bool:
         start = perf_counter_ns()
         with self._rvv_gdn_state():
             self.model_runner.execute_model(scheduler_output, layered_prefill=True)
             if budget_ns:
                 budget_ns = max(1, budget_ns - (perf_counter_ns() - start))
-            return self.model_runner.advance_layered_prefill(budget_ns)
+            return self._layered_runner.advance_layered_prefill(budget_ns)
 
     def advance_layered_prefill(self, budget_ns: int) -> bool:
         with self._rvv_gdn_state():
-            return self.model_runner.advance_layered_prefill(budget_ns)
+            return self._layered_runner.advance_layered_prefill(budget_ns)
 
     def discard_layered_prefill(self) -> None:
-        self.model_runner.discard_layered_prefill()
+        self._layered_runner.discard_layered_prefill()
 
     def get_pacc_counters(self) -> dict[str, int]:
         return {

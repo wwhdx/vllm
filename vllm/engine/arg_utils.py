@@ -2685,20 +2685,10 @@ class EngineArgs:
         ):
             from vllm.utils.rvv_qwen36 import (
                 RVV_QWEN36_WORKER,
-                bundled_qwen36_library_paths,
-                supports_qwen36_rvv_hardware,
-                supports_qwen36_rvv_model,
+                bundled_qwen36_available,
             )
 
-            library, router = bundled_qwen36_library_paths()
-            if (
-                supports_qwen36_rvv_model(model_config)
-                and library.is_file()
-                and router.is_file()
-                and "RVV_CPU_LIBRARY" not in os.environ
-                and "RVV_MOE_ROUTER_LIBRARY" not in os.environ
-                and supports_qwen36_rvv_hardware(library)
-            ):
+            if bundled_qwen36_available(model_config):
                 parallel_config.worker_cls = RVV_QWEN36_WORKER
                 model_config.enforce_eager = True
                 logger.info("Using the bundled Qwen3.6 RVV worker in eager mode.")
@@ -3159,17 +3149,35 @@ class EngineArgs:
                 "or produce incorrect outputs.",
             )
 
-        # The EVB2 hybrid-cache probe explicitly opts in to both features.
         if (
             current_platform.is_cpu()
             and current_platform.get_cpu_architecture() == CpuArchEnum.RISCV
-            and not (
-                os.environ.get("RVV_HYBRID_CACHE_PROBE") == "1"
+        ):
+            from vllm.utils.rvv_defaults import rvv_enabled
+            from vllm.utils.rvv_qwen36 import (
+                RVV_QWEN36_WORKER,
+                bundled_qwen36_available,
+            )
+
+            # Cache policy is resolved before the worker class is selected.
+            rvv_cache = (
+                self.worker_cls in ("auto", RVV_QWEN36_WORKER)
+                and self.enforce_eager is not False
+                and self.compilation_config.mode is None
+                and self.tensor_parallel_size == self.pipeline_parallel_size == 1
+                and self.data_parallel_size == self.prefill_context_parallel_size == 1
+                and self.speculative_config is None
+                and self.kv_transfer_config is None
+                and not self.enable_lora
+                and bundled_qwen36_available(model_config)
+            )
+            if (
+                rvv_enabled("RVV_HYBRID_CACHE_PROBE", rvv_cache)
                 and model_config.architecture == "Qwen3_5MoeForConditionalGeneration"
                 and self.enable_chunked_prefill
                 and self.enable_prefix_caching
-            )
-        ):
+            ):
+                return
             logger.info(
                 "Chunked prefill is not supported for"
                 "RISC-V CPUs; "

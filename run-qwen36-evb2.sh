@@ -27,15 +27,6 @@ export VLLM_HOST_IP=127.0.0.1 VLLM_NO_USAGE_STATS=1
 export VLLM_CACHE_ROOT="$deploy_dir/vllm-cache"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 
-export RVV_DECODER_LAYER="${RVV_DECODER_LAYER:-1}"
-export RVV_PACKED_GATE_CODEC="${RVV_PACKED_GATE_CODEC:-1}"
-export RVV_PACKED_DOWN_CODEC="${RVV_PACKED_DOWN_CODEC:-1}"
-export RVV_GDN_BLOCKED_STATE="${RVV_GDN_BLOCKED_STATE:-1}"
-export RVV_MMAP_EXPERTS="${RVV_MMAP_EXPERTS:-1}"
-export RVV_HYBRID_CACHE_PROBE="${RVV_HYBRID_CACHE_PROBE:-1}"
-export RVV_GDN_PREFILL_CHECKPOINT="${RVV_GDN_PREFILL_CHECKPOINT:-1}"
-export RVV_LM_HEAD_CODEC="${RVV_LM_HEAD_CODEC:-1}"
-
 # -P keeps the source checkout from shadowing the installed wheel.
 exec "$python" -P -B -m vllm.entrypoints.cli.main serve "$model_dir" \
     --config "$script_dir/qwen36-evb2.yaml" "$@"
