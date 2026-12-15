@@ -760,10 +760,14 @@ def decoder_layer_dispatch(
         calls["rvv_gdn_moe_block"] = calls.get("rvv_gdn_moe_block", 0) + 1
         return out, residual_out
 
-    begin = getattr(library, "rvv_full_decode_begin_bf16", None)
-    end = getattr(library, "rvv_full_decode_end_bf16", None)
-    full_decode = begin is not None and end is not None and expert_layout == 4
+    full_decode = (
+        expert_layout == 4
+        and hasattr(library, "rvv_full_decode_begin_bf16")
+        and hasattr(library, "rvv_full_decode_end_bf16")
+    )
     if full_decode:
+        begin = library.rvv_full_decode_begin_bf16
+        end = library.rvv_full_decode_end_bf16
         begin.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_long] * 4
         end.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_long]
         begin.restype = end.restype = ctypes.c_int

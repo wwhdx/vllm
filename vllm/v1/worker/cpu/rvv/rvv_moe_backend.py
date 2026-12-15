@@ -449,6 +449,7 @@ def moe_dispatch(
                 if (
                     down_weight is not None
                     and raw_exact_w13 is not None
+                    and pacc is not None
                     and 512 <= m <= 1024
                     and weight_key in exact_w13_bounds
                 ):
