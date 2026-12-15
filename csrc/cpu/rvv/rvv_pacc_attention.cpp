@@ -328,8 +328,8 @@ bool pack_value(const PaccAttentionRequest& attn, const QueryBlock& block,
       "vl", "vtype", "memory"
 
 template <bool TwoQ, bool TwoK>
-void qk(const uint16_t* a0, const uint16_t* a1, const Panel& panel,
-        float* score0, float* score1, float* peaks) {
+inline void qk_tiles(const uint16_t* a0, const uint16_t* a1,
+                     const Panel& panel) {
   const uint16_t* b0 = panel.key[0];
   const uint16_t* b1 = panel.key[1];
   int blocks = Width / 8;
@@ -363,7 +363,12 @@ void qk(const uint16_t* a0, const uint16_t* a1, const Panel& panel,
         [blocks] "+&r"(blocks)
       : [edge] "r"(Tile), [depth] "r"(2), [two_q] "i"(TwoQ), [two_k] "i"(TwoK)
       : VREGS);
+}
 
+template <bool TwoQ, bool TwoK>
+void qk(const uint16_t* a0, const uint16_t* a1, const Panel& panel,
+        float* score0, float* score1, float* peaks) {
+  qk_tiles<TwoQ, TwoK>(a0, a1, panel);
   long t0 = 1L << 24, t4 = t0 | (4L << 27);
   long t8 = t0 | (8L << 27), t12 = t0 | (12L << 27);
   long count = Tile;
@@ -803,9 +808,155 @@ void write_output(const PaccAttentionRequest& attn, const QueryBlock& block,
   }
 }
 
+// Consume a 64 x 64 QK accumulator as two 32-key softmax slices. The
+// register order matches exp_sum_column, including the FP32 sum tree.
+// v16 holds the running max, v18 the largest positive delta, v20 the
+// denominator, v22 the sum for this slice. Narrow only after reducing.
+inline bool fold_scores(long base, const float* maximum, const float* sum,
+                        float* updated, _Float16* out) {
+  static_assert(Tile == 64 && ScoreStride == 128 && SoftmaxKeys == 32);
+  long idx, bad, runs = Tile / SoftmaxKeys;
+  auto* p0 = out;
+  auto* p1 = out + 16 * ScoreStride;
+  auto* p2 = out + 4 * ScoreStride;
+  auto* p3 = out + 20 * ScoreStride;
+  auto* p4 = out + 8 * ScoreStride;
+  auto* p5 = out + 24 * ScoreStride;
+  auto* p6 = out + 12 * ScoreStride;
+  auto* p7 = out + 28 * ScoreStride;
+  asm volatile(MATRIX_BF16 R"(
+    sf.vsettnt zero, %[edge], e32, w1
+    vle32.v v16, (%[max])
+    vle32.v v20, (%[sum])
+    vmv.v.i v18, 0
+    1:
+    .irp col, 0,1,2,3
+      addi %[idx], %[base], 0+\col
+      sf.vtmv.v.t v0, %[idx]
+      addi %[idx], %[base], 16+\col
+      sf.vtmv.v.t v2, %[idx]
+      addi %[idx], %[base], 4+\col
+      sf.vtmv.v.t v4, %[idx]
+      addi %[idx], %[base], 20+\col
+      sf.vtmv.v.t v6, %[idx]
+      addi %[idx], %[base], 8+\col
+      sf.vtmv.v.t v8, %[idx]
+      addi %[idx], %[base], 24+\col
+      sf.vtmv.v.t v10, %[idx]
+      addi %[idx], %[base], 12+\col
+      sf.vtmv.v.t v12, %[idx]
+      addi %[idx], %[base], 28+\col
+      sf.vtmv.v.t v14, %[idx]
+      .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
+        vfsub.vv \reg, \reg, v16
+      .endr
+      .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
+        vfmax.vv v18, v18, \reg
+      .endr
+      .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
+        vfmax.vf \reg, \reg, %[low]
+      .endr
+      .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
+        vfmin.vf \reg, \reg, %[high]
+      .endr
+      .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
+        sf.vfexp.v \reg, \reg
+      .endr
+      vfadd.vv v24, v0, v2
+      vfadd.vv v26, v4, v6
+      vfadd.vv v28, v8, v10
+      vfadd.vv v30, v12, v14
+      vfadd.vv v24, v24, v26
+      vfadd.vv v28, v28, v30
+      .if \col == 0
+        vfadd.vv v22, v24, v28
+      .else
+        vfadd.vv v24, v24, v28
+        .if \col == 3
+          vfadd.vv v22, v22, v24
+        .else
+          vfadd.vv v22, v24, v22
+        .endif
+      .endif
+      vsetvli zero, %[edge], e16, m1, ta, ma
+      .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
+        vfncvt.f.f.w \reg, \reg
+      .endr
+      vse16.v v0, (%[p0])
+      vse16.v v2, (%[p1])
+      vse16.v v4, (%[p2])
+      vse16.v v6, (%[p3])
+      vse16.v v8, (%[p4])
+      vse16.v v10, (%[p5])
+      vse16.v v12, (%[p6])
+      vse16.v v14, (%[p7])
+      sf.vsettnt zero, %[edge], e32, w1
+      .irp ptr, %[p0],%[p1],%[p2],%[p3],%[p4],%[p5],%[p6],%[p7]
+        .if \col == 3
+          add \ptr, \ptr, %[step]
+        .else
+          addi \ptr, \ptr, 256
+        .endif
+      .endr
+    .endr
+    vfadd.vv v20, v22, v20
+    addi %[base], %[base], 32
+    addi %[runs], %[runs], -1
+    bnez %[runs], 1b
+    vse32.v v20, (%[dst])
+    vmfgt.vf v0, v18, %[high]
+    vcpop.m %[bad], v0
+  )" MATRIX_END
+               : [base] "+&r"(base), [runs] "+&r"(runs), [idx] "=&r"(idx),
+                 [bad] "=&r"(bad), [p0] "+&r"(p0), [p1] "+&r"(p1),
+                 [p2] "+&r"(p2), [p3] "+&r"(p3), [p4] "+&r"(p4), [p5] "+&r"(p5),
+                 [p6] "+&r"(p6), [p7] "+&r"(p7)
+               : [edge] "r"(Tile), [max] "r"(maximum), [sum] "r"(sum),
+                 [dst] "r"(updated),
+                 [step] "r"((SoftmaxKeys - 3) * ScoreStride * sizeof(_Float16)),
+                 [low] "f"(-87.3365447505f), [high] "f"(8.0f)
+               : VREGS);
+  return !bad;
+}
+
+// Clamp speculative exponents before narrowing. A delta above 8 means
+// softmax must rescale. Recompute that panel using the ordinary QK path.
+inline bool try_fused_softmax(SoftmaxState& state, _Float16* score) {
+  static_assert(PanelKeys == 2 * Tile);
+  alignas(64) float tmp[ScoreStride];
+  bool valid = true;
+  for (int h = 0; h < 2; ++h) {
+    auto* out = score + h * Tile;
+    float* next = tmp + h * Tile;
+    const auto* maximum = state.max + h * Tile;
+    const long base = (1L << 24) | (long(h * 8) << 27);
+    valid &= fold_scores(base, maximum, state.sum + h * Tile, next, out);
+    valid &= fold_scores(base | (4L << 27), maximum, next, next,
+                         out + Tile * ScoreStride);
+  }
+  asm volatile(MATRIX_BF16 "sf.vtdiscard\n" MATRIX_END ::
+                   : "vl", "vtype", "memory");
+  if (valid) {
+    auto sum = __riscv_vle32_v_f32m4(tmp, ScoreStride);
+    __riscv_vse32_v_f32m4(state.sum, sum, ScoreStride);
+  }
+  return valid;
+}
+
 void prepare_scores(ComputeStorage& scratch, SoftmaxState& state, Panel& panel,
                     float* score, int owner, int position, int q0, int q1,
                     int first_key, int keys) {
+  // Full, unmasked panels can publish FP16 probabilities straight from QK.
+  // Leave the online state untouched until every tile passes the scale check.
+  if (panel.fp16 && first_key && q0 == Tile && q1 == Tile &&
+      keys == PanelKeys && position >= first_key + PanelKeys - 1) {
+    qk_tiles<true, true>(scratch.q[0], scratch.q[1], panel);
+    if (try_fused_softmax(state, reinterpret_cast<_Float16*>(score))) {
+      panel.pv_keys[owner] = PanelKeys;
+      panel.rescale_mask[owner] = 0;
+      return;
+    }
+  }
   if (q1) {
     if (keys > Tile)
       qk<true, true>(scratch.q[0], scratch.q[1], panel, score, score + Tile,
