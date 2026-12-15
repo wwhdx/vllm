@@ -484,6 +484,7 @@ typedef struct {
   const rvv_pacc_expert_batch* batch;
   float* activations;
   bool grouped;
+  const __bf16* raw_down;
 } ExactW13Completion;
 
 static void enqueue_exact_w2(void* context, long group) {
@@ -491,9 +492,10 @@ static void enqueue_exact_w2(void* context, long group) {
   const rvv_pacc_expert_batch* batch = completion->batch;
   float* act = completion->activations;
   const bool grouped = completion->grouped;
+  const __bf16* raw_down = completion->raw_down;
   const long begin = batch->offsets[group], end = batch->offsets[group + 1];
   const long expert = batch->ids[batch->order[begin]];
-#pragma omp task firstprivate(batch, act, begin, end, expert, grouped)
+#pragma omp task firstprivate(batch, act, begin, end, expert, grouped, raw_down)
   {
     enum { tile = 16, hidden = 2048, intermediate = 512, blocks = hidden / tile };
 #pragma omp taskloop grainsize(16)
@@ -505,7 +507,7 @@ static void enqueue_exact_w2(void* context, long group) {
     // Keep each expanded W2 tile across every routed row of this expert.
 #pragma omp taskloop grainsize(4)
     for (long block = 0; block < blocks; ++block) {
-      project_down_tile(act, NULL, batch->expert_output, batch->order, batch->down,
+      project_down_tile(act, raw_down, batch->expert_output, batch->order, batch->down,
                         expert * blocks + block, begin, end, intermediate, hidden,
                         block * tile, tile, true, true, grouped);
     }
@@ -587,7 +589,8 @@ static long moe_packed_impl(
   const bool expert_jobs = widen_down && hidden == 2048 && topk == 8 && groups > 0;
   uint8_t eligible[groups > 0 ? groups : 1];
   long guard_groups = 0;
-  const bool early = m >= 385 && m < 512;
+  const bool early = (m >= 385 && m < 512) ||
+                     (w2 && exact_w13 && m >= 512 && m <= 1024);
   const bool can_mix = long_prefill && m <= 4096 && pacc_experts != NULL &&
                        min_w2_rows > 0 && output_grouped && exact_w13 != NULL && bounds != NULL;
   long regular_rows = 0;
@@ -603,7 +606,9 @@ static long moe_packed_impl(
   const long small_limit = regular_rows * 3 > assignments * 2 ? 8 : 0;
 
   if ((early || mixed) && expert_jobs && exact_w13 != NULL && bounds != NULL) {
-    const long mixed_minimum = m <= 1152 ? 48 : 64;
+    // With a dedicated submission team even a half tile can overlap
+    // the CPU experts. Keep the exponent check for every extra group.
+    const long mixed_minimum = m <= 1024 ? 32 : (m <= 1152 ? 48 : 64);
     const long minimum = mixed ? mixed_minimum : 32;
     const long maximum = mixed ? RVV_PACC_MIN_EXPERT_ROWS - 1 : assignments;
     guard_groups = rvv_prepare_exact_w13(x, packed_x, ids, order, offsets, groups,
@@ -690,7 +695,7 @@ static long moe_packed_impl(
       .min_w2_rows = min_w2_rows,
       .w2_groups = w2_groups,
   };
-  ExactW13Completion exact_completion = {&batch, act, grouped};
+  ExactW13Completion exact_completion = {&batch, act, grouped, w2};
 #else
   const bool grouped = false;
   int64_t* inverse = NULL;
@@ -721,7 +726,7 @@ static long moe_packed_impl(
       // Leave the master and four workers free for PACC input preparation
       // and the SwiGLU/W2 jobs that become ready. Those workers
       // can run tasks at the barrier while the others compute small experts.
-      const int reserved = (device_output || early_offload || m >= 1024) &&
+      const int reserved = (device_output || early_offload || can_mix || m >= 1024) &&
           omp_get_num_threads() >= 16 ? 5 : 0;
       if (reserved && omp_get_thread_num() >= reserved) {
         for (long work = atomic_fetch_add_explicit(&next_cpu_job, 1, memory_order_relaxed);
@@ -915,6 +920,21 @@ long rvv_moe_packed_down_codec_pacc_exact_w13_bf16(
     const rvv_pacc_w13_bounds* bounds) {
   return moe_packed(x, w13, NULL, ids, weights, output, gate_up, act,
                     expert_output, order, offsets, packed_x, down, NULL, m, hidden,
+                    intermediate, topk, NULL, NULL, pacc_device, 0, NULL, false,
+                    pacc_w13, bounds);
+}
+
+// Uncompressed down weights stay on the host. The same exponent guard
+// used for medium batches decides which W13 groups can move to XSfmm.
+long rvv_moe_packed_raw_pacc_exact_w13_bf16(
+    const __bf16* x, const __bf16* w13, const __bf16* down,
+    const int32_t* ids, const float* weights, __bf16* output, float* gate_up,
+    float* act, float* expert_output, const int64_t* order, int64_t* offsets,
+    __bf16* packed_x, long m, long hidden, long intermediate, long topk,
+    rvv_pacc_exact_w13_fn pacc_w13, void* pacc_device,
+    const rvv_pacc_w13_bounds* bounds) {
+  return moe_packed(x, w13, down, ids, weights, output, gate_up, act,
+                    expert_output, order, offsets, packed_x, NULL, NULL, m, hidden,
                     intermediate, topk, NULL, NULL, pacc_device, 0, NULL, false,
                     pacc_w13, bounds);
 }

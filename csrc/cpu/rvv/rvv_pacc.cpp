@@ -2803,7 +2803,11 @@ static long run_experts(Devices& devices, const rvv_pacc_expert_batch* batch,
       ? prepare_shared_w13(devices, *batch, retained, pipeline) : ShortInputs{};
   // Short scoring groups may read completed panels. Admit and fill panels
   // during the regular dense prefill, where they can be reused across tiles.
-  auto* cache_layer = retained
+  // A short prefill rarely reuses its panels. Filling them competes
+  // with the small expert jobs on the host. Qwen routes eight times per row.
+  const bool short_batch = batch->groups > 0 &&
+      batch->offsets[batch->groups] <= 1024 * 8;
+  auto* cache_layer = retained || short_batch
       ? (batch->down ? devices.w2_weights.find_existing(*batch->down) : nullptr)
       : devices.w2_weights.prepare(*batch);
   const int minimum_rows = retained ? 1 : RVV_PACC_MIN_EXPERT_ROWS;

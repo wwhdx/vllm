@@ -69,6 +69,7 @@ def moe_dispatch(
     pacc_grouped_output = False
     pacc_tile_codec = False
     pacc_exact_w13 = None
+    raw_exact_w13 = None
     pacc_mixed_w13 = None
     pack_w13_with_bounds = None
     if pacc is not None and pacc.moe_callback is not None:
@@ -90,6 +91,12 @@ def moe_dispatch(
                 pacc_exact_w13 = exact_prefill
                 pacc_exact_w13.argtypes = pacc_prefill.argtypes + [ctypes.c_void_p]
                 pacc_exact_w13.restype = ctypes.c_long
+                raw_exact_w13 = getattr(
+                    library, "rvv_moe_packed_raw_pacc_exact_w13_bf16", None
+                )
+                if raw_exact_w13 is not None:
+                    raw_exact_w13.argtypes = pacc_exact_w13.argtypes
+                    raw_exact_w13.restype = ctypes.c_long
                 pack_w13_with_bounds = pack_with_bounds
                 pack_w13_with_bounds.argtypes = (
                     [ctypes.c_void_p] * 2 + [ctypes.c_long, ctypes.c_void_p]
@@ -439,7 +446,19 @@ def moe_dispatch(
                     intermediate,
                     topk,
                 )
-                if bounds is not None:
+                if (
+                    down_weight is not None
+                    and raw_exact_w13 is not None
+                    and 512 <= m <= 1024
+                    and weight_key in exact_w13_bounds
+                ):
+                    pacc.run_moe(
+                        raw_exact_w13,
+                        None,
+                        arguments,
+                        w13_bounds=exact_w13_bounds[weight_key].data_ptr(),
+                    )
+                elif bounds is not None:
                     pacc.run_moe(
                         pacc_exact_w13, None, arguments, w13_bounds=bounds.data_ptr()
                     )
