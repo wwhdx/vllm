@@ -11,31 +11,41 @@
   #include <omp.h>
 #endif
 
+static inline bool direct_codec_tile(long batch, long tile, long k, long block_k) {
+  return batch >= 2 && batch <= 4 && tile == 16 && block_k == 128 && k % 4 == 0;
+}
+
 #if defined(__riscv_zvbb)
-// The EVB2 codec dispatch below guarantees K is a multiple of 128 and
-// tile == 16. Keep FP32 sums live across chunks. A fixed row count removes
-// the per-K row tests without keeping two full decoded blocks in registers.
+static inline __attribute__((always_inline)) void accumulate_codec_column(
+    const __bf16* x, long k, long rows, vbfloat16m2_t w, vfloat32m4_t* c0,
+    vfloat32m4_t* c1, vfloat32m4_t* c2, vfloat32m4_t* c3) {
+  *c0 = __riscv_vfwmaccbf16_vf_f32m4(*c0, x[0], w, 16);
+  *c1 = __riscv_vfwmaccbf16_vf_f32m4(*c1, x[k], w, 16);
+  if (rows >= 3) *c2 = __riscv_vfwmaccbf16_vf_f32m4(*c2, x[2 * k], w, 16);
+  if (rows == 4) *c3 = __riscv_vfwmaccbf16_vf_f32m4(*c3, x[3 * k], w, 16);
+}
+
+// For two to four rows, reuse each block across all rows before loading
+// the next. One block represents four K steps of 16 output channels.
+// Two blocks plus four FP32 m4 accumulators would fill every register.
 static inline __attribute__((always_inline)) void linear_codec_small(
     const __bf16* x, PackedRow encoded, __bf16* out, long rows, long k,
-    long n, __bf16* decoded) {
+    long n) {
   vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(0.0f, 16);
   vfloat32m4_t c1 = c0, c2 = c0, c3 = c0;
   const uint8_t* src = encoded.payload;
-  for (long j = 0; j < k; j += 128) {
-    src = unpack_codec_blocks(encoded.headers + j * 16 / RVV_CODEC_BLOCK,
-                              src, 128 * 16, decoded, false);
-#pragma clang loop unroll_count(4)
-    for (long i = 0; i < 128; ++i) {
-      const vbfloat16m2_t w = __riscv_vle16_v_bf16m2(decoded + i * 16, 16);
-      c0 = __riscv_vfwmaccbf16_vf_f32m4(c0, x[j + i], w, 16);
-      c1 = __riscv_vfwmaccbf16_vf_f32m4(c1, x[k + j + i], w, 16);
-      if (rows >= 3) {
-        c2 = __riscv_vfwmaccbf16_vf_f32m4(c2, x[2 * k + j + i], w, 16);
-      }
-      if (rows == 4) {
-        c3 = __riscv_vfwmaccbf16_vf_f32m4(c3, x[3 * k + j + i], w, 16);
-      }
-    }
+#pragma clang loop unroll(disable)
+  for (long j = 0; j < k; j += 4) {
+    vbfloat16m4_t first, second;
+    src = load_codec_block(src, encoded.headers[j / 4], &first, &second);
+    accumulate_codec_column(x + j, k, rows,
+        __riscv_vget_v_bf16m4_bf16m2(first, 0), &c0, &c1, &c2, &c3);
+    accumulate_codec_column(x + j + 1, k, rows,
+        __riscv_vget_v_bf16m4_bf16m2(first, 1), &c0, &c1, &c2, &c3);
+    accumulate_codec_column(x + j + 2, k, rows,
+        __riscv_vget_v_bf16m4_bf16m2(second, 0), &c0, &c1, &c2, &c3);
+    accumulate_codec_column(x + j + 3, k, rows,
+        __riscv_vget_v_bf16m4_bf16m2(second, 1), &c0, &c1, &c2, &c3);
   }
   __riscv_vse16_v_bf16m2(out, __riscv_vfncvtbf16_f_f_w_bf16m2(c0, 16), 16);
   __riscv_vse16_v_bf16m2(out + n, __riscv_vfncvtbf16_f_f_w_bf16m2(c1, 16), 16);
@@ -112,16 +122,16 @@ static inline void linear_tile(const __bf16* x, const __bf16* weight,
 #if defined(__riscv_zvbb)
     if (encoded != NULL && codec_block_k) {
       const PackedRow row = rvv_codec_row(encoded, col / tile, k * tile);
-      if (tile == 16 && codec_block_k == 128 && k % 128 == 0) {
+      if (direct_codec_tile(batch, tile, k, codec_block_k)) {
         switch (batch) {
           case 2:
-            linear_codec_small(x, row, output + col, 2, k, n, decoded);
+            linear_codec_small(x, row, output + col, 2, k, n);
             return;
           case 3:
-            linear_codec_small(x, row, output + col, 3, k, n, decoded);
+            linear_codec_small(x, row, output + col, 3, k, n);
             return;
           case 4:
-            linear_codec_small(x, row, output + col, 4, k, n, decoded);
+            linear_codec_small(x, row, output + col, 4, k, n);
             return;
         }
       }
@@ -201,7 +211,10 @@ static int gdn_decode_layer(
 #endif
   long decoded_elements = 1;
   if (codec_block_k && (qkvz_codec != NULL || out_codec != NULL)) {
-    decoded_elements = codec_block_k * tile;
+    if (!direct_codec_tile(batch, tile, hidden, codec_block_k) ||
+        !direct_codec_tile(batch, tile, value_dim, codec_block_k)) {
+      decoded_elements = codec_block_k * tile;
+    }
   } else if (requests > 1 && qkvz_codec != NULL) {
     decoded_elements = hidden * tile;
   }
@@ -219,7 +232,7 @@ static int gdn_decode_layer(
   __bf16* normalized = ba + ba_count;
 #pragma omp parallel
   {
-    // Keep a single expanded weight tile per thread and reuse it across rows.
+    // Larger batches reuse a single expanded weight tile per thread.
     _Alignas(64) __bf16 decoded[decoded_elements];
 #pragma omp for schedule(static) nowait
     for (long col = 0; col < ba_dim; col += linear_step) {

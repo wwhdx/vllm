@@ -69,6 +69,23 @@ static inline vbfloat16m4_t expand32(const uint8_t* low, vuint8m2_t code,
       __riscv_vwaddu_wv_u16m4(shifted, __riscv_vle8_v_u8m2(low, 32), 32));
 }
 
+// The 32-lane layout stores 64 low bytes followed by 32 pairs of
+// nibbles. RAW blocks have no nibble plane and advance by 128 bytes.
+static inline __attribute__((always_inline)) const uint8_t* load_codec_block(
+    const uint8_t* source, uint8_t base, vbfloat16m4_t* first,
+    vbfloat16m4_t* second) {
+  const size_t vl = 32;
+  if (base == RVV_CODEC_RAW) {
+    *first = __riscv_vle16_v_bf16m4((const __bf16*)source, vl);
+    *second = __riscv_vle16_v_bf16m4((const __bf16*)source + vl, vl);
+    return source + RVV_CODEC_RAW_BYTES;
+  }
+  const vuint8m2_t code = __riscv_vle8_v_u8m2(source + RVV_CODEC_BLOCK, vl);
+  *first = expand32(source, __riscv_vand_vx_u8m2(code, 15, vl), base);
+  *second = expand32(source + vl, __riscv_vsrl_vx_u8m2(code, 4, vl), base);
+  return source + RVV_CODEC_PACKED_BYTES;
+}
+
 static inline void store_tile_32(void* output, long index, vbfloat16m4_t bits,
                                  bool fp32) {
   if (fp32) {
@@ -85,22 +102,12 @@ static inline __attribute__((always_inline)) const uint8_t* unpack_codec_blocks(
   for (long block = 0; block < elements; block += RVV_CODEC_BLOCK) {
     const uint8_t base = headers[block / RVV_CODEC_BLOCK];
     vbfloat16m4_t first, second;
-    if (base == RVV_CODEC_RAW) {
-      if (!fp32) {
-        memcpy((__bf16*)decoded + block, source, RVV_CODEC_RAW_BYTES);
-        source += RVV_CODEC_RAW_BYTES;
-        continue;
-      }
-      const __bf16* raw = (const __bf16*)source;
-      first = __riscv_vle16_v_bf16m4(raw, 32);
-      second = __riscv_vle16_v_bf16m4(raw + 32, 32);
+    if (base == RVV_CODEC_RAW && !fp32) {
+      memcpy((__bf16*)decoded + block, source, RVV_CODEC_RAW_BYTES);
       source += RVV_CODEC_RAW_BYTES;
-    } else {
-      const vuint8m2_t code = __riscv_vle8_v_u8m2(source + 64, 32);
-      first = expand32(source, __riscv_vand_vx_u8m2(code, 15, 32), base);
-      second = expand32(source + 32, __riscv_vsrl_vx_u8m2(code, 4, 32), base);
-      source += RVV_CODEC_PACKED_BYTES;
+      continue;
     }
+    source = load_codec_block(source, base, &first, &second);
     store_tile_32(decoded, block, first, fp32);
     store_tile_32(decoded, block + 32, second, fp32);
   }
@@ -125,13 +132,12 @@ static inline const __bf16* packed_bf16_tile(const __bf16* raw,
 }
 
 static inline vfloat32m4_t fold_gemv_streams(vfloat32m8_t streams) {
-  return __riscv_vfadd_vv_f32m4(
-      __riscv_vget_v_f32m8_f32m4(streams, 0),
-      __riscv_vget_v_f32m8_f32m4(streams, 1), 16);
+  return __riscv_vfadd_vv_f32m4(__riscv_vget_v_f32m8_f32m4(streams, 0),
+                                __riscv_vget_v_f32m8_f32m4(streams, 1), 16);
 }
 
 static inline __bf16 reduce_gemv_streams(vfloat32m4_t first,
-                                        vfloat32m4_t second) {
+                                         vfloat32m4_t second) {
   const vfloat32m4_t total = __riscv_vfadd_vv_f32m4(first, second, 16);
   const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
   return (__bf16)__riscv_vfmv_f_s_f32m1_f32(
@@ -140,25 +146,19 @@ static inline __bf16 reduce_gemv_streams(vfloat32m4_t first,
 
 // For VLEN 128, maintain the four 16-lane accumulators and reduction order
 // of gemv_dot_bf16 while expanding a 64-element codec block at a time.
-static inline __bf16 gemv_dot_bf16_codec(const __bf16* x, PackedRow row, long k) {
+static inline __bf16 gemv_dot_bf16_codec(const __bf16* x, PackedRow row,
+                                         long k) {
   const size_t vl = 32;
   const uint8_t* source = row.payload;
   vfloat32m8_t s01 = __riscv_vfmv_v_f_f32m8(0.0f, vl), s23 = s01;
   for (long j = 0; j < k; j += RVV_CODEC_BLOCK) {
     const uint8_t base = row.headers[j / RVV_CODEC_BLOCK];
     vbfloat16m4_t first, second;
-    if (base == RVV_CODEC_RAW) {
-      first = __riscv_vle16_v_bf16m4((const __bf16*)source, vl);
-      second = __riscv_vle16_v_bf16m4((const __bf16*)source + vl, vl);
-      source += RVV_CODEC_RAW_BYTES;
-    } else {
-      const vuint8m2_t code = __riscv_vle8_v_u8m2(source + 64, vl);
-      first = expand32(source, __riscv_vand_vx_u8m2(code, 15, vl), base);
-      second = expand32(source + 32, __riscv_vsrl_vx_u8m2(code, 4, vl), base);
-      source += RVV_CODEC_PACKED_BYTES;
-    }
-    s01 = __riscv_vfwmaccbf16_vv_f32m8(s01, __riscv_vle16_v_bf16m4(x + j, vl), first, vl);
-    s23 = __riscv_vfwmaccbf16_vv_f32m8(s23, __riscv_vle16_v_bf16m4(x + j + vl, vl), second, vl);
+    source = load_codec_block(source, base, &first, &second);
+    s01 = __riscv_vfwmaccbf16_vv_f32m8(s01, __riscv_vle16_v_bf16m4(x + j, vl),
+                                       first, vl);
+    s23 = __riscv_vfwmaccbf16_vv_f32m8(
+        s23, __riscv_vle16_v_bf16m4(x + j + vl, vl), second, vl);
   }
   return reduce_gemv_streams(fold_gemv_streams(s01), fold_gemv_streams(s23));
 }
@@ -166,9 +166,9 @@ static inline __bf16 gemv_dot_bf16_codec(const __bf16* x, PackedRow row, long k)
 // Each pass computes two of the four original GEMV streams for both
 // positions. This leaves vector registers for decoding and loading the
 // shared row while retaining the single-position reduction tree.
-static inline void gemv_dot_bf16_decode_pair(
-    const __bf16* x, const __bf16* raw, PackedRow encoded, long k,
-    __bf16* first, __bf16* second) {
+static inline void gemv_dot_bf16_decode_pair(const __bf16* x, const __bf16* raw,
+                                             PackedRow encoded, long k,
+                                             __bf16* first, __bf16* second) {
   enum { lanes = 32, reduced_lanes = 16 };
   float first_partial[reduced_lanes], second_partial[reduced_lanes];
   for (long half = 0; half < RVV_CODEC_BLOCK; half += lanes) {
@@ -182,11 +182,11 @@ static inline void gemv_dot_bf16_decode_pair(
       } else {
         const uint8_t base = encoded.headers[group / RVV_CODEC_BLOCK];
         if (base == RVV_CODEC_RAW) {
-          weights = __riscv_vle16_v_bf16m4(
-              (const __bf16*)source + half, lanes);
+          weights = __riscv_vle16_v_bf16m4((const __bf16*)source + half, lanes);
           source += RVV_CODEC_RAW_BYTES;
         } else {
-          vuint8m2_t code = __riscv_vle8_v_u8m2(source + RVV_CODEC_BLOCK, lanes);
+          vuint8m2_t code =
+              __riscv_vle8_v_u8m2(source + RVV_CODEC_BLOCK, lanes);
           code = half ? __riscv_vsrl_vx_u8m2(code, 4, lanes)
                       : __riscv_vand_vx_u8m2(code, 15, lanes);
           weights = expand32(source + half, code, base);
@@ -194,9 +194,11 @@ static inline void gemv_dot_bf16_decode_pair(
         }
       }
       sum0 = __riscv_vfwmaccbf16_vv_f32m8(
-          sum0, __riscv_vle16_v_bf16m4(x + group + half, lanes), weights, lanes);
+          sum0, __riscv_vle16_v_bf16m4(x + group + half, lanes), weights,
+          lanes);
       sum1 = __riscv_vfwmaccbf16_vv_f32m8(
-          sum1, __riscv_vle16_v_bf16m4(x + k + group + half, lanes), weights, lanes);
+          sum1, __riscv_vle16_v_bf16m4(x + k + group + half, lanes), weights,
+          lanes);
     }
 
     const vfloat32m4_t folded0 = fold_gemv_streams(sum0);
