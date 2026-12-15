@@ -1236,6 +1236,8 @@ __pacc_kernel__ void paired_projection_kernel(const pacc_u* worker, void* argume
   }
 }
 
+constexpr int kWideProjectionMinRows = 384;
+static_assert(kWideProjectionMinRows >= kWorkersPerDevice * kTile);
 constexpr int kWideDepthPanel = kPairedProjectionDepth;
 constexpr int kWideSliceWords = kTile * kWideDepthPanel;
 constexpr int kWideColumnPanel = 4 * kTile;
@@ -1332,14 +1334,15 @@ __attribute__((always_inline)) inline void accumulate_projection_four_columns(
 
 #undef LOAD_PROJECTION_K
 
-template <bool last>
-void wide_multiply_row(const WideProjectionMessage& job, const uint16_t* a,
-                       const uint16_t* b, int row, int col, int rows) {
+template <bool last, bool carry = false>
+__attribute__((always_inline)) inline void wide_multiply_row(
+    const WideProjectionMessage& job, const uint16_t* a, const uint16_t* b,
+    int row, int col, int rows) {
   constexpr int kWidth = 2 * kTile;
   // Store pairs of columns contiguously in the existing FP32 workspace.
   // Stride by the actual row count to keep an incomplete tile within bounds.
   auto* partial = job.partial + size_t(row) * kWideColumns + (job.first_col + col) * rows;
-  if constexpr (last) {
+  if constexpr (last && !carry) {
     asm volatile(PROJECTION_XSFMM_BEGIN
                  "sf.vsettnt zero, %0, e32, w1\n"
                  "sf.vtzero.t mt0\nsf.vtzero.t mt4\n"
@@ -1354,36 +1357,48 @@ void wide_multiply_row(const WideProjectionMessage& job, const uint16_t* a,
     auto* out = job.output + size_t(row) * kWideColumns + col;
     store_paired_projection(out, kWideColumns, rows, 0);
     store_paired_projection(out + kWidth, kWideColumns, rows, 8L << 27);
-  } else {
+  } else if constexpr (!carry) {
     transfer_projection_tiles<false>(partial, rows, 0);
     transfer_projection_tiles<false>(partial + kWidth * rows, rows, 8L << 27);
   }
-  asm volatile(PROJECTION_XSFMM_BEGIN "sf.vtdiscard\n" PROJECTION_XSFMM_END ::: "memory");
+  if constexpr (last || !carry) {
+    asm volatile(PROJECTION_XSFMM_BEGIN "sf.vtdiscard\n" PROJECTION_XSFMM_END ::
+                     : "memory");
+  }
 }
 
 __pacc_kernel__ void wide_projection_kernel(const pacc_u* worker, void* argument) {
   auto& job = *static_cast<WideProjectionMessage*>(argument);
   auto* sram = static_cast<uint16_t*>(worker->sram);
   const int uid = worker->uid;
-  // Preserve the SDK's two K slices and defer BF16 rounding to the final write.
-  for (int slice = 0; slice < 2; ++slice) {
-    const int depth_offset = slice * kWideSliceWords;
-    for (int col = 0; col < kWideDeviceColumns; col += kWideColumnPanel) {
-      auto* local_weight = sram + uid * kWideSliceWords;
-      const auto* weight = job.weight + size_t(col + uid * kTile) * kWideDepth + depth_offset;
-      stage_paired_projection_input<2048>(local_weight, weight);
-      w2_workers_barrier(job);
-      for (int row = uid * kTile; row < job.rows; row += kWorkersPerDevice * kTile) {
-        const auto* a = job.input + size_t(row) * kWideDepth + depth_offset;
-        const int rows = std::min(job.rows - row, kTile);
-        if (slice == 0) {
-          wide_multiply_row<false>(job, a, sram, row, col, rows);
-        } else {
-          wide_multiply_row<true>(job, a, sram, row, col, rows);
-        }
-      }
-      w2_workers_barrier(job);
+  // Each worker owns one full tile. Compute it last in slice 0 and first
+  // in slice 1 so its FP32 partial never leaves the matrix registers. Only
+  // RVV staging and scalar barriers may run while mt0/4/8/12 are live.
+  constexpr int step = kWorkersPerDevice * kTile;
+  const int first = uid * kTile;
+  auto* local_weight = sram + uid * kWideSliceWords;
+  const auto* held = job.input + size_t(first) * kWideDepth;
+  for (int col = 0; col < kWideDeviceColumns; col += kWideColumnPanel) {
+    const auto* weight = job.weight + size_t(col + first) * kWideDepth;
+    stage_paired_projection_input<2048>(local_weight, weight);
+    w2_workers_barrier(job);
+    for (int row = first + step; row < job.rows; row += step) {
+      const auto* a = job.input + size_t(row) * kWideDepth;
+      wide_multiply_row<false>(job, a, sram, row, col,
+                               std::min(job.rows - row, kTile));
     }
+    wide_multiply_row<false, true>(job, held, sram, first, col, kTile);
+    w2_workers_barrier(job);
+    stage_paired_projection_input<2048>(local_weight, weight + kWideSliceWords);
+    w2_workers_barrier(job);
+    wide_multiply_row<true, true>(job, held + kWideSliceWords, sram, first, col,
+                                  kTile);
+    for (int row = first + step; row < job.rows; row += step) {
+      const auto* a = job.input + size_t(row) * kWideDepth + kWideSliceWords;
+      wide_multiply_row<true>(job, a, sram, row, col,
+                              std::min(job.rows - row, kTile));
+    }
+    w2_workers_barrier(job);
   }
 }
 
@@ -2624,7 +2639,8 @@ extern "C" void rvv_pacc_gemm_bf16(const Devices* devices, const uint16_t* x,
         reinterpret_cast<uintptr_t>(fp32) | reinterpret_cast<uintptr_t>(packed_x) |
         reinterpret_cast<uintptr_t>(weight);
     // Keep the column partitions on separate cache lines during direct writes.
-    if (m >= 384 && device_addresses % PACC_DATA_ALIGN == 0) {
+    if (m >= kWideProjectionMinRows &&
+        device_addresses % PACC_DATA_ALIGN == 0) {
       pack_output_projection_input<true>(x, packed_x, m, out);
       launch_wide_projection(*devices, packed_x, weight, out, fp32, m);
       return;
