@@ -644,6 +644,12 @@ def run_benchmark(cases, args, journal):
             ],
             "token_ids": list(token_ids.values()),
         }
+        if isinstance(case, PhaseCase) and case.pp and case.tg:
+            barrier = max(first_times.values())
+            result["phase_wall_s"] = {
+                "submit_to_all_seed": barrier - start,
+                "all_seed_to_last": max(last_times.values()) - barrier,
+            }
         if args.context_matrix and not args.phase_bench:
             result["metrics"] = stream_metrics(
                 case,
