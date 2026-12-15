@@ -11,6 +11,7 @@
 #include "rvv_gdn_kernels.h"
 #include "rvv_linear_kernels.h"
 #include "rvv_moe_codec.h"
+#include "rvv_moe_kernels.h"
 
 static inline vfloat32m4_t widen(const __bf16* x, size_t vl) {
   return __riscv_vfwcvtbf16_f_f_v_f32m4(__riscv_vle16_v_bf16m2(x, vl), vl);
@@ -356,3 +357,66 @@ void rvv_apply_attention_gate_bf16(
     }
   }
 }
+
+#if defined(__riscv_zvbb)
+// Immutable weights only. Positions, rotary cache, residuals and KV state
+// belong to the current step and must never be retained here.
+typedef struct {
+  const void *input_norm, *post_norm, *qkv, *out, *q_norm, *k_norm;
+  const void* moe[6];
+  const rvv_expert_tile_codec* experts;
+  const rvv_codec_matrix *qkv_codec, *out_codec;
+  long fp_input, fp_post, fp_q, fp_k, fp_router;
+  float eps_input, eps_post, eps_q, eps_k;
+} full_decode_plan;
+
+int rvv_full_decode_begin_bf16(
+    const full_decode_plan* p, const __bf16* x, const __bf16* residual,
+    const int64_t* positions, const __bf16* cache, __bf16* rows,
+    __bf16* skip, long batch, long cache_rows, long axis_stride,
+    long token_stride) {
+  if (batch < 1 || batch > 8 || !residual) return 0;
+  __bf16 normed[batch * 2048];
+  rvv_gemma_rms_norm_bf16(x, residual, p->input_norm, normed, skip,
+                          batch, 2048, p->eps_input, p->fp_input);
+  if (batch == 1) {
+    return full_attention_input_bf16(
+        normed, p->qkv, p->q_norm, p->k_norm, positions, cache, rows, 2048,
+        16, 2, 256, 64, cache_rows, axis_stride, p->fp_q, p->fp_k,
+        p->eps_q, p->eps_k, p->qkv_codec);
+  }
+  return rvv_full_attention_batch_input_bf16(
+      normed, p->qkv, p->q_norm, p->k_norm, positions, cache, rows, 2048,
+      16, 2, 256, 64, cache_rows, axis_stride, p->fp_q, p->fp_k,
+      batch, token_stride, p->eps_q, p->eps_k);
+}
+
+int rvv_full_decode_end_bf16(
+    const full_decode_plan* p, const __bf16* attn, const __bf16* rows,
+    const __bf16* skip, __bf16* out, __bf16* residual_out,
+    const void* const* tables, rvv_topk_fn route, long batch) {
+  if (batch < 1 || batch > 8) return -1;
+  __bf16 projected[batch * 2048], normed[batch * 2048];
+  const __bf16* gate = rows + 5120;
+  if (batch == 1) {
+    full_attention_output_bf16(attn, gate, p->out, tables[2], projected,
+                               4096, 2048, p->out_codec);
+  } else {
+    rvv_full_attention_batch_output_bf16(attn, gate, p->out, tables[2],
+                                         projected, 4096, 2048, batch, 9216);
+  }
+  rvv_gemma_rms_norm_bf16(projected, skip, p->post_norm, normed, residual_out,
+                          batch, 2048, p->eps_post, p->fp_post);
+  const void* const* w = p->moe;
+  int ok = batch == 1
+      ? rvv_moe_layer_codec_bf16(
+            normed, w[0], w[1], w[2], w[3], w[4], w[5], tables[1], tables[2],
+            out, route, 2048, 512, 256, 8, p->fp_router, &p->experts->compact.packed.codec)
+      : rvv_moe_batch_layer_tile_codec_bf16(
+            normed, w[0], w[1], w[2], w[3], w[4], w[5], tables[1], tables[2],
+            out, route, batch, p->fp_router, p->experts);
+  // KV was updated between begin and end. Resume only the MoE on failure.
+  if (!ok) memcpy(out, normed, sizeof(normed));
+  return ok;
+}
+#endif

@@ -24,6 +24,17 @@ class _ProjectionCodec(ctypes.Structure):
     _fields_ = [("qkvz", _CodecMatrix), ("out", _CodecMatrix)]
 
 
+class _FullDecodePlan(ctypes.Structure):
+    _fields_ = [
+        ("weights", ctypes.c_void_p * 12),
+        ("experts", ctypes.c_void_p),
+        ("qkv_codec", ctypes.c_void_p),
+        ("out_codec", ctypes.c_void_p),
+        ("fp", ctypes.c_long * 5),
+        ("eps", ctypes.c_float * 4),
+    ]
+
+
 class _DecoderPlan(ctypes.Structure):
     _fields_ = [
         ("norm", ctypes.c_void_p),
@@ -341,17 +352,8 @@ def decoder_layer_dispatch(
             return None
         return impl, metadata, slots
 
-    def cpu_attention(layer, qkvg):
-        context = eager_cpu_attention_context(layer)
-        if context is None:
-            return attention_fallback(layer, qkvg)
+    def try_packed_decode(layer, qkvg, context, output=None):
         impl, metadata, slots = context
-        batch = qkvg.size(0)
-        if metadata.max_query_len != 1 or metadata.num_actual_tokens != batch:
-            return attention_fallback(layer, qkvg)
-
-        kv_cache = layer.kv_cache
-        key = "rvv_full_attn_eager_decode"
         if (
             packed_decode is not None
             and layer.isa == "rvv"
@@ -364,11 +366,12 @@ def decoder_layer_dispatch(
             and impl.sliding_window == -1
             and impl.kv_cache_dtype in ("auto", "bfloat16")
         ):
-            output = torch.empty((batch, 4096), dtype=qkvg.dtype, device=qkvg.device)
+            if output is None:
+                output = qkvg.new_empty((qkvg.size(0), 4096))
             layout = (True,) if impl.tiled_kv else ()
             if packed_decode(
                 qkvg,
-                kv_cache,
+                layer.kv_cache,
                 output,
                 slots,
                 metadata.query_start_loc,
@@ -378,10 +381,27 @@ def decoder_layer_dispatch(
                 impl.scale,
                 *layout,
             ):
+                key = "rvv_full_attn_eager_decode"
                 calls[key] = calls.get(key, 0) + 1
                 packed_key = "rvv_full_attn_packed_decode"
                 calls[packed_key] = calls.get(packed_key, 0) + 1
-                return output, qkvg.narrow(1, 5120, 4096)
+                return output
+        return None
+
+    def cpu_attention(layer, qkvg):
+        context = eager_cpu_attention_context(layer)
+        if context is None:
+            return attention_fallback(layer, qkvg)
+        impl, metadata, slots = context
+        batch = qkvg.size(0)
+        if metadata.max_query_len != 1 or metadata.num_actual_tokens != batch:
+            return attention_fallback(layer, qkvg)
+
+        kv_cache = layer.kv_cache
+        key = "rvv_full_attn_eager_decode"
+        output = try_packed_decode(layer, qkvg, context)
+        if output is not None:
+            return output, qkvg.narrow(1, 5120, 4096)
 
         # Eager decode can resolve KV state once and run the same C++ kernels
         # in order. The opaque ops track the write dependency for compilation.
@@ -740,6 +760,150 @@ def decoder_layer_dispatch(
         calls["rvv_gdn_moe_block"] = calls.get("rvv_gdn_moe_block", 0) + 1
         return out, residual_out
 
+    begin = getattr(library, "rvv_full_decode_begin_bf16", None)
+    end = getattr(library, "rvv_full_decode_end_bf16", None)
+    full_decode = begin is not None and end is not None and expert_layout == 4
+    if full_decode:
+        begin.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_long] * 4
+        end.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_long]
+        begin.restype = end.restype = ctypes.c_int
+
+    @cache
+    def full_plan(layer, packed):
+        if (
+            type(layer) is not Qwen3_5DecoderLayer
+            or layer.layer_type != "full_attention"
+            or layer.use_attn_reduce_scatter_for_moe
+            or layer.layer_scale
+            or type(layer.self_attn) is not Qwen3NextAttention
+            or (packed and not batch_attention)
+        ):
+            return None
+        attn = layer.self_attn
+        projections = attention_plan(attn, packed)
+        moe = moe_plan(layer.mlp)
+        norms = layer.input_layernorm, layer.post_attention_layernorm
+        if (
+            projections is None
+            or moe is None
+            or any(
+                type(n) is not GemmaRMSNorm
+                or n.weight.shape != (2048,)
+                or not n.weight.is_contiguous()
+                or n.weight.device.type != "cpu"
+                or n.weight.dtype not in (torch.bfloat16, torch.float32)
+                for n in norms
+            )
+        ):
+            return None
+        runner, routed, _, shared, gate, batch_weights = moe
+        if packed:
+            if batch_weights is None:
+                return None
+            gate, *shared = batch_weights
+        if gate is None or shared is None:
+            return None
+        experts = routed.w13_weight, routed.w2_weight
+        encoded = codec.weights(*(w.data_ptr() for w in experts))
+        if encoded is None:
+            return None
+        qkv, out = (
+            (None, None)
+            if packed
+            else attention_projection_weights.get(attn, (None, None))
+        )
+        weights = (*(n.weight for n in norms), *projections, gate, *experts, *shared)
+        normalizers = (*norms, attn.q_norm, attn.k_norm)
+        plan = _FullDecodePlan(
+            (ctypes.c_void_p * 12)(*(w.data_ptr() for w in weights)),
+            encoded,
+            ctypes.addressof(qkv[0]) if qkv else None,
+            ctypes.addressof(out[0]) if out else None,
+            (ctypes.c_long * 5)(
+                *(n.weight.dtype == torch.float32 for n in normalizers),
+                runner.gate.out_dtype == torch.float32,
+            ),
+            (ctypes.c_float * 4)(*(n.variance_epsilon for n in normalizers)),
+        )
+        modules = (layer, *norms, attn, layer.mlp)
+        return plan, weights, runner.router, modules, attn.rotary_emb, attn.attn
+
+    def full_block(layer, hidden, residual, positions, batch, scratch):
+        selected = full_plan(layer, batch > 1)
+        if (
+            selected is None
+            or residual is None
+            or hidden.shape != (batch, 2048)
+            or residual.shape != hidden.shape
+            or hidden.dtype != torch.bfloat16
+            or residual.dtype != torch.bfloat16
+            or hidden.device.type != "cpu"
+            or residual.device.type != "cpu"
+            or not hidden.is_contiguous()
+            or not residual.is_contiguous()
+        ):
+            return None
+        plan, _, router, modules, rotary, attention = selected
+        if (
+            router.capture_fn is not None
+            or router._routing_replay_out is not None
+            or any(
+                m._forward_hooks or m._forward_pre_hooks or "forward" in m.__dict__
+                for m in modules
+            )
+        ):
+            return None
+        context = eager_cpu_attention_context(attention)
+        if context is None:
+            return None
+        metadata = context[1]
+        if metadata.max_query_len != 1 or metadata.num_actual_tokens != batch:
+            return None
+        table = rotary._match_cos_sin_cache_dtype(hidden)
+        if (
+            table.dtype != torch.bfloat16
+            or table.device.type != "cpu"
+            or table.shape[1:] != (64,)
+            or not table.is_contiguous()
+        ):
+            return None
+        rows, skip, value = scratch
+        if not begin(
+            ctypes.byref(plan),
+            hidden.data_ptr(),
+            residual.data_ptr(),
+            positions.data_ptr(),
+            table.data_ptr(),
+            rows.data_ptr(),
+            skip.data_ptr(),
+            batch,
+            table.size(0),
+            positions.stride(0) if positions.ndim == 2 else 0,
+            positions.stride(-1),
+        ):
+            return None
+        # A rejected packed call has not touched KV. The eager path can
+        # run the original block from the unchanged hidden state.
+        if try_packed_decode(attention, rows, context, value) is None:
+            return None
+        out = torch.empty_like(hidden)
+        res_out = torch.empty_like(hidden)
+        status = end(
+            ctypes.byref(plan),
+            value.data_ptr(),
+            rows.data_ptr(),
+            skip.data_ptr(),
+            out.data_ptr(),
+            res_out.data_ptr(),
+            tables,
+            router_pointer,
+            batch,
+        )
+        if status < 0:
+            raise RuntimeError("Invalid full attention decode batch")
+        calls["rvv_full_decode_blocks"] = calls.get("rvv_full_decode_blocks", 0) + 1
+        return (out if status else layer.mlp(out)), res_out
+
     def prepare_chains(model, batch):
         packed = batch > 1
         groups, owners = [], []
@@ -880,6 +1044,20 @@ def decoder_layer_dispatch(
                 model, input_ids, positions, intermediate_tensors, inputs_embeds
             )
         residual = None
+        use_full = (
+            full_decode
+            and batch <= 8
+            and positions.device.type == "cpu"
+            and positions.dtype == torch.int64
+            and positions.shape in ((batch,), (3, batch))
+        )
+        if use_full:
+            # Lifetime is one model invocation, including concurrent workers.
+            scratch = (
+                hidden.new_empty((batch, 9216)),
+                torch.empty_like(hidden),
+                hidden.new_empty((batch, 4096)),
+            )
         chain_args = (batch,) if packed else ()
         key = "rvv_gdn_moe_batch_chain_blocks" if packed else "rvv_gdn_moe_chain_blocks"
         for layers, entries, encoded, projections in groups:
@@ -925,6 +1103,13 @@ def decoder_layer_dispatch(
                         pointer is not None for pointer in encoded[:done]
                     )
             for layer in layers[done:]:
+                if use_full and entries is None:
+                    result = full_block(
+                        layer, hidden, residual, positions, batch, scratch
+                    )
+                    if result is not None:
+                        hidden, residual = result
+                        continue
                 hidden, residual = layer(
                     positions=positions, hidden_states=hidden, residual=residual
                 )
