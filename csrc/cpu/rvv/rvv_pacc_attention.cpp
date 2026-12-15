@@ -189,19 +189,35 @@ bool pack_key(const PaccAttentionRequest& attn, const QueryBlock& block,
           attn.key + attn.pages[pos / attn.page_size] * attn.cache_stride +
           head + offset;
       if constexpr (!Validate) {
-        // Full 32-key stripes are contiguous. Expose all eight loads and
-        // their permuted destinations to the scheduler at once.
-        if (pitch == SoftmaxKeys && take == SoftmaxKeys) {
-          for (int d = 0; d < Width; d += 8) {
-            uint16_t* out = panel.key[half] + d * Tile + copied;
-#pragma clang loop unroll(full)
-            for (int r = 0; r < 8; ++r) {
-              const auto x = __riscv_vle16_v_u16m1(page + (d + r) * SoftmaxKeys,
-                                                   SoftmaxKeys);
-              __riscv_vse16_v_u16m1(out + (matrix_row(r)) * Tile, x,
-                                    SoftmaxKeys);
-            }
-          }
+        // A full X390 register holds two contiguous rows. Store the low then
+        // high halves of each group of four registers in matrix_row order.
+        if (pitch == SoftmaxKeys && take == SoftmaxKeys &&
+            __riscv_vlenb() == 128) {
+          static_assert(Width == 256 && Tile == 64 && SoftmaxKeys == 32);
+          auto* src = page;
+          auto* dst = panel.key[half] + copied;
+          long loops = Width / 8;
+          asm volatile(
+              R"(
+            vsetvli zero, %[vl], e16, m1, ta, ma
+            1:
+            vl4re16.v v0, (%[src])
+            addi %[src], %[src], 512
+            vslidedown.vx v4, v0, %[vl]
+            vslidedown.vx v5, v1, %[vl]
+            vslidedown.vx v6, v2, %[vl]
+            vslidedown.vx v7, v3, %[vl]
+            .irp v, v0,v1,v2,v3,v4,v5,v6,v7
+              vse16.v \v, (%[dst])
+              addi %[dst], %[dst], 128
+            .endr
+            addi %[loops], %[loops], -1
+            bnez %[loops], 1b
+          )"
+              : [src] "+&r"(src), [dst] "+&r"(dst), [loops] "+&r"(loops)
+              : [vl] "r"(SoftmaxKeys)
+              : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "vl", "vtype",
+                "memory");
           copied += take;
           continue;
         }
@@ -850,9 +866,15 @@ inline bool fold_scores(long base, const float* maximum, const float* sum,
       .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
         vfsub.vv \reg, \reg, v16
       .endr
-      .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
-        vfmax.vv v18, v18, \reg
-      .endr
+      # Use the sum temporaries before exp to shorten the max dependency.
+      vfmax.vv v24, v0, v2
+      vfmax.vv v26, v4, v6
+      vfmax.vv v28, v8, v10
+      vfmax.vv v30, v12, v14
+      vfmax.vv v24, v24, v26
+      vfmax.vv v28, v28, v30
+      vfmax.vv v24, v24, v28
+      vfmax.vv v18, v18, v24
       .irp reg, v0,v2,v4,v6,v8,v10,v12,v14
         vfmax.vf \reg, \reg, %[low]
       .endr
