@@ -1247,6 +1247,14 @@ int submit_pacc_attention(PaccAttentionWorkspace& workspace,
                           pacc* const* handles,
                           const PaccAttentionRequest& request, bool tiled_kv) {
   if (workspace.in_flight) return -EBUSY;
+  // Devices independently write adjacent groups of heads. A shared
+  // cache line can lose one device's stores on writeback. Decline before
+  // touching the buffer so a contiguous but offset view can run on CPU.
+  static_assert((Group * Width * sizeof(uint16_t)) % PACC_DATA_ALIGN == 0);
+  if (!request.output ||
+      reinterpret_cast<uintptr_t>(request.output) % PACC_DATA_ALIGN != 0) {
+    return -EINVAL;
+  }
   if (request.query_tokens <= 0 || request.kv_tokens < request.query_tokens ||
       request.kv_tokens > std::numeric_limits<int>::max() - PanelKeys ||
       request.page_size <= 0 || request.page_size % SoftmaxKeys != 0 ||
