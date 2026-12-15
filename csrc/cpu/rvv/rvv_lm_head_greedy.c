@@ -169,16 +169,17 @@ static int pack_hidden(const __bf16* input, HeadDigits digits,
 
 // SiFive sf.vqdot.vx accumulates four signed byte products into each i32 lane.
 // Encode it directly so the library can still use the regular RVV toolchain.
-#define HEAD_DOT_PAIR(high, low, x) \
-  "lw t0, 0(%[a" #x                 \
-  "])\n"                            \
-  "lw t1, 4(%[a" #x                 \
-  "])\n"                            \
-  ".insn r 0x57, 6, 0x59, " #high   \
-  ", t0, v24\n"                     \
-  ".insn r 0x57, 6, 0x59, " #low    \
-  ", t1, v24\n"                     \
-  "addi %[a" #x "], %[a" #x "], 8\n"
+#define HEAD_DOT_PAIR(high, low, x, reg, offset)                \
+  "lw t0, (" #offset ")(%[a" #x "])\n"                         \
+  "lw t1, (" #offset "+4)(%[a" #x "])\n"                       \
+  ".insn r 0x57, 6, 0x59, " #high ", t0, " #reg "\n"           \
+  ".insn r 0x57, 6, 0x59, " #low ", t1, " #reg "\n"
+#define HEAD_DOT_ROWS(reg, offset)                              \
+  HEAD_DOT_PAIR(v0, v4, 0, reg, offset)                         \
+  ".if %c[rows] >= 2\n" HEAD_DOT_PAIR(v8, v12, 1, reg, offset) \
+  ".endif\n"                                                   \
+  ".if %c[rows] == 3\n" HEAD_DOT_PAIR(v16, v20, 2, reg, offset) \
+  ".endif\n"
 
 // Three hidden rows use six m4 accumulators. Further rows reuse the tile
 // from the private cache in a second or third pass.
@@ -202,14 +203,22 @@ static inline __attribute__((always_inline)) void dot_rows(
       "vmv.v.i v20, 0\n"
       ".endif\n"
       "1:\n"
-      "vle32.v v24, (%[w])\n"
-      "addi %[w], %[w], 64\n"
-      HEAD_DOT_PAIR(v0, v4, 0)
+      // Each m8 load supplies two disjoint m4 sources. Advance the
+      // digit pointers once per four weight groups.
+      "vl8re32.v v24, (%[w])\n"
+      "addi %[w], %[w], 128\n"
+      HEAD_DOT_ROWS(v24, 0)
+      HEAD_DOT_ROWS(v28, 8)
+      "vl8re32.v v24, (%[w])\n"
+      "addi %[w], %[w], 128\n"
+      HEAD_DOT_ROWS(v24, 16)
+      HEAD_DOT_ROWS(v28, 24)
+      "addi %[a0], %[a0], 32\n"
       ".if %c[rows] >= 2\n"
-      HEAD_DOT_PAIR(v8, v12, 1)
+      "addi %[a1], %[a1], 32\n"
       ".endif\n"
       ".if %c[rows] == 3\n"
-      HEAD_DOT_PAIR(v16, v20, 2)
+      "addi %[a2], %[a2], 32\n"
       ".endif\n"
       "bne %[w], %[end], 1b\n"
       "vse32.v v0, (%[out])\n"
@@ -232,10 +241,64 @@ static inline __attribute__((always_inline)) void dot_rows(
       : "t0", "t1", "vl", "vtype", "memory", "v0", "v1", "v2", "v3", "v4",
         "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
         "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
-        "v25", "v26", "v27");
+        "v25", "v26", "v27", "v28", "v29", "v30", "v31");
 }
 
+#undef HEAD_DOT_ROWS
 #undef HEAD_DOT_PAIR
+
+// Single active row: consume each pair of unpacked words immediately.
+// v8..15 hold the two signed-byte groups in the same order as unpack_tile6.
+// Mask both halves of each e64 lane before switching back to e32,m4.
+static inline void dot_compact_row(const uint8_t* packed, const HeadDigits* digits,
+                                   HeadSums* sums) {
+  const uint8_t* tail = packed + 2 * HEAD_TILE_WORDS;
+  const uint8_t* end = tail;
+  const uint32_t* x = (*digits)[0];
+  __asm__ volatile(
+      ".option push\n"
+      ".option arch, +zvbc\n"
+      "vsetivli zero, 16, e32, m4, ta, ma\n"
+      "vmv.v.i v0, 0\n"
+      "vmv.v.i v4, 0\n"
+      "1:\n"
+      "vsetvli zero, %[vl], e32, m8, ta, ma\n"
+      "vle16.v v24, (%[p])\n"
+      "vle8.v v28, (%[tail])\n"
+      "addi %[p], %[p], 64\n"
+      "addi %[tail], %[tail], 32\n"
+      "vzext.vf2 v8, v24\n"
+      "vzext.vf4 v16, v28\n"
+      "lw t0, 0(%[x])\n"
+      "lw t1, 4(%[x])\n"
+      "vmul.vx v8, v8, %[mul]\n"
+      "vand.vx v8, v8, %[hi]\n"
+      "vsetivli zero, 16, e64, m8, ta, ma\n"
+      "vclmul.vx v16, v16, %[spread]\n"
+      "lw t2, 8(%[x])\n"
+      "lw t3, 12(%[x])\n"
+      "vand.vx v16, v16, %[lo]\n"
+      "vor.vv v8, v8, v16\n"
+      "addi %[x], %[x], 16\n"
+      "vsetivli zero, 16, e32, m4, ta, ma\n"
+      ".insn r 0x57, 6, 0x59, v0, t0, v8\n"
+      ".insn r 0x57, 6, 0x59, v4, t1, v8\n"
+      ".insn r 0x57, 6, 0x59, v0, t2, v12\n"
+      ".insn r 0x57, 6, 0x59, v4, t3, v12\n"
+      "bne %[p], %[end], 1b\n"
+      "vse32.v v0, (%[out])\n"
+      "addi t0, %[out], 64\n"
+      "vse32.v v4, (t0)\n"
+      ".option pop"
+      : [p] "+&r"(packed), [tail] "+&r"(tail), [x] "+&r"(x)
+      : [out] "r"(sums), [end] "r"(end), [vl] "r"(32), [mul] "r"(0x400001),
+        [hi] "r"(0xc0c0fcfc), [spread] "r"(0x440000),
+        [lo] "r"(UINT64_C(0x3c3c00003c3c0000))
+      : "t0", "t1", "t2", "t3", "vl", "vtype", "memory", "v0", "v1", "v2",
+        "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",
+        "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21",
+        "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29");
+}
 
 static inline void unpack_tile6(const uint8_t* packed, uint32_t* unpacked) {
   enum { vl = 32 };
@@ -348,23 +411,27 @@ static int greedy_bf16(const __bf16* input, const __bf16* weights,
       }
       for (long col = start; col < end; col += HEAD_LANES) {
         _Alignas(64) HeadSums sums[HEAD_MAX_ROWS];
-        const uint32_t* tile;
-        if (compact) {
-          const uint8_t* source =
-              (const uint8_t*)packed + col / HEAD_LANES * HEAD_TILE_BYTES_6;
-          unpack_tile6(source, unpacked);
-          tile = unpacked;
+        const uint8_t* source =
+            (const uint8_t*)packed + col / HEAD_LANES * HEAD_TILE_BYTES_6;
+        if (compact && active == 1) {
+          dot_compact_row(source, digits, sums);
         } else {
-          tile = (const uint32_t*)packed + col * HEAD_WORDS;
+          const uint32_t* tile;
+          if (compact) {
+            unpack_tile6(source, unpacked);
+            tile = unpacked;
+          } else {
+            tile = (const uint32_t*)packed + col * HEAD_WORDS;
+          }
+          int r = 0;
+          for (; r + 3 <= active; r += 3) {
+            dot_rows(tile, digits + r, sums + r, 3);
+          }
+          if (active - r == 2) dot_rows(tile, digits + r, sums + r, 2);
+          if (active - r == 1) dot_rows(tile, digits + r, sums + r, 1);
         }
-        int r = 0;
-        for (; r + 3 <= active; r += 3) {
-          dot_rows(tile, digits + r, sums + r, 3);
-        }
-        if (active - r == 2) dot_rows(tile, digits + r, sums + r, 2);
-        if (active - r == 1) dot_rows(tile, digits + r, sums + r, 1);
 
-        for (r = 0; r < active; ++r) {
+        for (int r = 0; r < active; ++r) {
           const HeadInputBounds x = inputs[r];
           __bf16* limit = upper + r * n + col;
           HeadBest best = local_threshold[r];
