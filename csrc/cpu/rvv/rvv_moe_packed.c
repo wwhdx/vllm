@@ -197,7 +197,6 @@ static inline void project_down_tile(
 }
 
 #if defined(RVV_TARGET_EVB2)
-enum { MAX_EXPERT_JOB_ROWS = 64 };
 
 typedef struct {
   long begin;
@@ -651,8 +650,16 @@ static long moe_packed_impl(
                             gate_up, selected);
     }
   }
+  // With vector SwiGLU the host can process more small experts while
+  // the device runs. Bound the tail of the CPU queue for short prefills.
+#if defined(RVV_USE_SKL_SWIGLU)
+  const bool short_mixed = m > 512 && m <= 1024 && (can_mix || early_offload);
+#else
+  const bool short_mixed = false;
+#endif
+  const long job_rows = short_mixed ? 48 : 64;
   const long job_capacity =
-      split_jobs ? groups + assignments / MAX_EXPERT_JOB_ROWS : 1;
+      split_jobs ? groups + assignments / job_rows : 1;
   ExpertJob jobs[job_capacity];
   long job_count = 0;
   if (split_jobs) {
@@ -663,16 +670,16 @@ static long moe_packed_impl(
           : ((early_offload || small_offload) && eligible[group]) ||
             (!early_offload && last - first >= RVV_PACC_MIN_EXPERT_ROWS);
       const long rows = last - first;
-      if (overlap && !try_pacc && rows > MAX_EXPERT_JOB_ROWS && rows <= 80) {
+      if (overlap && !try_pacc && rows > job_rows && rows <= job_rows * 5 / 4) {
         const long middle = first + balanced_expert_split(rows);
         jobs[job_count++] = (ExpertJob){first, middle, rows, group, false};
         jobs[job_count++] = (ExpertJob){middle, last, rows, group, false};
         continue;
       }
-      for (long begin = first; begin < last; begin += MAX_EXPERT_JOB_ROWS) {
-        const long end = last - begin < MAX_EXPERT_JOB_ROWS
+      for (long begin = first; begin < last; begin += job_rows) {
+        const long end = last - begin < job_rows
                              ? last
-                             : begin + MAX_EXPERT_JOB_ROWS;
+                             : begin + job_rows;
         jobs[job_count++] = (ExpertJob){begin, end, last - first, group, try_pacc};
       }
     }
@@ -723,11 +730,11 @@ static long moe_packed_impl(
     }
 #if defined(RVV_TARGET_EVB2)
     if (overlap) {
-      // Leave the master and four workers free for PACC input preparation
+      // Leave the master and helpers free for PACC input preparation
       // and the SwiGLU/W2 jobs that become ready. Those workers
       // can run tasks at the barrier while the others compute small experts.
       const int reserved = (device_output || early_offload || can_mix || m >= 1024) &&
-          omp_get_num_threads() >= 16 ? 5 : 0;
+          omp_get_num_threads() >= 16 ? (short_mixed ? 3 : 5) : 0;
       if (reserved && omp_get_thread_num() >= reserved) {
         for (long work = atomic_fetch_add_explicit(&next_cpu_job, 1, memory_order_relaxed);
              work < job_count;
