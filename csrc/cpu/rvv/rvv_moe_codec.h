@@ -69,23 +69,6 @@ static inline vbfloat16m4_t expand32(const uint8_t* low, vuint8m2_t code,
       __riscv_vwaddu_wv_u16m4(shifted, __riscv_vle8_v_u8m2(low, 32), 32));
 }
 
-// The 32-lane layout stores 64 low bytes followed by 32 pairs of
-// nibbles. RAW blocks have no nibble plane and advance by 128 bytes.
-static inline __attribute__((always_inline)) const uint8_t* load_codec_block(
-    const uint8_t* source, uint8_t base, vbfloat16m4_t* first,
-    vbfloat16m4_t* second) {
-  const size_t vl = 32;
-  if (base == RVV_CODEC_RAW) {
-    *first = __riscv_vle16_v_bf16m4((const __bf16*)source, vl);
-    *second = __riscv_vle16_v_bf16m4((const __bf16*)source + vl, vl);
-    return source + RVV_CODEC_RAW_BYTES;
-  }
-  const vuint8m2_t code = __riscv_vle8_v_u8m2(source + RVV_CODEC_BLOCK, vl);
-  *first = expand32(source, __riscv_vand_vx_u8m2(code, 15, vl), base);
-  *second = expand32(source + vl, __riscv_vsrl_vx_u8m2(code, 4, vl), base);
-  return source + RVV_CODEC_PACKED_BYTES;
-}
-
 static inline void store_tile_32(void* output, long index, vbfloat16m4_t bits,
                                  bool fp32) {
   if (fp32) {
@@ -102,12 +85,22 @@ static inline __attribute__((always_inline)) const uint8_t* unpack_codec_blocks(
   for (long block = 0; block < elements; block += RVV_CODEC_BLOCK) {
     const uint8_t base = headers[block / RVV_CODEC_BLOCK];
     vbfloat16m4_t first, second;
-    if (base == RVV_CODEC_RAW && !fp32) {
-      memcpy((__bf16*)decoded + block, source, RVV_CODEC_RAW_BYTES);
+    if (base == RVV_CODEC_RAW) {
+      if (!fp32) {
+        memcpy((__bf16*)decoded + block, source, RVV_CODEC_RAW_BYTES);
+        source += RVV_CODEC_RAW_BYTES;
+        continue;
+      }
+      const __bf16* raw = (const __bf16*)source;
+      first = __riscv_vle16_v_bf16m4(raw, 32);
+      second = __riscv_vle16_v_bf16m4(raw + 32, 32);
       source += RVV_CODEC_RAW_BYTES;
-      continue;
+    } else {
+      const vuint8m2_t code = __riscv_vle8_v_u8m2(source + 64, 32);
+      first = expand32(source, __riscv_vand_vx_u8m2(code, 15, 32), base);
+      second = expand32(source + 32, __riscv_vsrl_vx_u8m2(code, 4, 32), base);
+      source += RVV_CODEC_PACKED_BYTES;
     }
-    source = load_codec_block(source, base, &first, &second);
     store_tile_32(decoded, block, first, fp32);
     store_tile_32(decoded, block + 32, second, fp32);
   }
@@ -154,7 +147,16 @@ static inline __bf16 gemv_dot_bf16_codec(const __bf16* x, PackedRow row,
   for (long j = 0; j < k; j += RVV_CODEC_BLOCK) {
     const uint8_t base = row.headers[j / RVV_CODEC_BLOCK];
     vbfloat16m4_t first, second;
-    source = load_codec_block(source, base, &first, &second);
+    if (base == RVV_CODEC_RAW) {
+      first = __riscv_vle16_v_bf16m4((const __bf16*)source, vl);
+      second = __riscv_vle16_v_bf16m4((const __bf16*)source + vl, vl);
+      source += RVV_CODEC_RAW_BYTES;
+    } else {
+      const vuint8m2_t code = __riscv_vle8_v_u8m2(source + 64, vl);
+      first = expand32(source, __riscv_vand_vx_u8m2(code, 15, vl), base);
+      second = expand32(source + 32, __riscv_vsrl_vx_u8m2(code, 4, vl), base);
+      source += RVV_CODEC_PACKED_BYTES;
+    }
     s01 = __riscv_vfwmaccbf16_vv_f32m8(s01, __riscv_vle16_v_bf16m4(x + j, vl),
                                        first, vl);
     s23 = __riscv_vfwmaccbf16_vv_f32m8(
