@@ -359,6 +359,132 @@ static void fused_w13_ready(void* context, long group) {
 }
 #endif
 
+static inline void codec_gate_channels(
+    const __bf16* x, const rvv_expert_codec* codec, float* act,
+    const int64_t* row_order, long begin, long end, long hidden,
+    long intermediate, long topk, long expert_start, long col,
+    bool stage_gate_rows, __bf16* gate_row, __bf16* up_row) {
+  const long tile = 16, count = end - begin;
+  const bool reuse = stage_gate_rows && count >= 3;
+  for (long channel = col; channel < col + tile; ++channel) {
+    const long index = expert_start + channel;
+    const PackedRow g = rvv_codec_row(&codec->gate_up, index, hidden);
+    const PackedRow u = rvv_codec_row(&codec->gate_up, index + intermediate,
+                                     hidden);
+    if (reuse) {
+      unpack_codec_row(g, hidden, gate_row);
+      unpack_codec_row(u, hidden, up_row);
+    }
+    for (long row = begin; row < end; row += 2) {
+      const long r0 = row_order[row];
+      const __bf16* x0 = x + (r0 / topk) * hidden;
+      if (row + 1 < end) {
+        const long r1 = row_order[row + 1];
+        const __bf16* x1 = x + (r1 / topk) * hidden;
+        float g0, g1, u0, u1;
+        if (reuse) {
+          dot_bf16_pair(x0, x1, gate_row, hidden, tile, &g0, &g1);
+          dot_bf16_pair(x0, x1, up_row, hidden, tile, &u0, &u1);
+        } else {
+          dot_bf16_pair_12(x0, x1, g, hidden, &g0, &g1);
+          dot_bf16_pair_12(x0, x1, u, hidden, &u0, &u1);
+        }
+        act[r0 * intermediate + channel] = swiglu(g0, u0);
+        act[r1 * intermediate + channel] = swiglu(g1, u1);
+      } else {
+        const float gate = reuse ? dot_bf16(x0, gate_row, hidden, tile)
+                                 : dot_bf16_12(x0, g, hidden);
+        const float up = reuse ? dot_bf16(x0, up_row, hidden, tile)
+                               : dot_bf16_12(x0, u, hidden);
+        act[r0 * intermediate + channel] = swiglu(gate, up);
+      }
+    }
+  }
+}
+
+// On EVB2, forcing this FP32 accumulation into the static worker produced
+// intermittent W2 mismatches even with a single thread and identical W13.
+static __attribute__((noinline)) void codec_down_channels(
+    const float* act, const __bf16* w2, const rvv_expert_codec* codec,
+    float* expert_output, const int64_t* row_order, long begin, long end,
+    long hidden, long intermediate, long expert_start, long col,
+    bool compressed_down, bool expand_down_rows, __bf16* down_row) {
+  const long tile = 16, count = end - begin;
+  // Expand the row once before the paired FP32 dot. Compressed paired
+  // dots can intermittently write a wrong value on EVB2, at any batch size.
+  const bool stage_down = compressed_down && expand_down_rows && count >= 2;
+  const bool use_codec_dot = compressed_down && !stage_down;
+  for (long channel = col; channel < col + tile; ++channel) {
+    const long index = expert_start + channel;
+    const PackedRow packed = compressed_down
+        ? rvv_codec_row(&codec->down, index, intermediate)
+        : (PackedRow){0};
+    // Stage the BF16 row once and share it across all routed activations.
+    // This keeps codec expansion outside the paired FP32 dot on EVB2.
+    if (stage_down) unpack_codec_row(packed, intermediate, down_row);
+    const __bf16* weight = use_codec_dot ? NULL
+        : (stage_down ? down_row : w2 + index * intermediate);
+    for (long row = begin; row < end; row += 2) {
+      const long r0 = row_order[row];
+      const float* a0 = act + r0 * intermediate;
+      float* y0 = expert_output + r0 * hidden + channel;
+      if (row + 1 < end) {
+        const long r1 = row_order[row + 1];
+        const float* a1 = act + r1 * intermediate;
+        float* y1 = expert_output + r1 * hidden + channel;
+        if (use_codec_dot) {
+          dot_mixed_pair_12(a0, a1, packed, intermediate, y0, y1);
+        } else {
+          dot_mixed_pair(a0, a1, weight, intermediate, tile, y0, y1);
+        }
+      } else {
+        *y0 = use_codec_dot ? dot_mixed_12(a0, packed, intermediate)
+                             : dot_mixed(a0, weight, intermediate, tile);
+      }
+    }
+  }
+}
+
+#if defined(RVV_TARGET_EVB2)
+// For 2-4 tokens the routed weights use the row codec even for shared
+// experts. Stripe each expert across the team to avoid both frequent
+// dynamic claims and the imbalance of assigning whole experts to workers.
+static void run_small_moe_codec(
+    const __bf16* x, const __bf16* w2, const rvv_expert_codec* codec,
+    const int32_t* ids, const float* weights, __bf16* output, float* act,
+    float* expert_output, const int64_t* order, const int64_t* offsets,
+    long groups, long m, const MoeSharedOutput* shared) {
+  enum { tile = 16, up_tiles = moe_intermediate / tile,
+         down_tiles = moe_hidden / tile };
+#pragma omp parallel
+  {
+    _Alignas(64) __bf16 gate[moe_hidden], up[moe_hidden], down[moe_intermediate];
+#pragma omp for schedule(static, 1)
+    for (long unit = 0; unit < groups * up_tiles; ++unit) {
+      const long group = unit / up_tiles;
+      const long begin = offsets[group], end = offsets[group + 1];
+      const long expert = ids[order[begin]];
+      codec_gate_channels(x, codec, act, order, begin, end, moe_hidden,
+                          moe_intermediate, moe_topk, expert * 2 * moe_intermediate,
+                          unit % up_tiles * tile, true, gate, up);
+    }
+    // A down row is one quarter as long as a gate or up row.
+#pragma omp for schedule(static, 4)
+    for (long unit = 0; unit < groups * down_tiles; ++unit) {
+      const long group = unit / down_tiles;
+      const long begin = offsets[group], end = offsets[group + 1];
+      const long expert = ids[order[begin]];
+      codec_down_channels(act, w2, codec, expert_output, order, begin, end,
+                          moe_hidden, moe_intermediate, expert * moe_hidden,
+                          unit % down_tiles * tile, codec->down.headers != NULL,
+                          true, down);
+    }
+    merge_expert_output(expert_output, weights, output, m, moe_hidden,
+                        moe_topk, shared);
+  }
+}
+#endif
+
 static void run_moe_codec(
     const __bf16* x, const __bf16* w13, const __bf16* w2,
     const rvv_expert_codec* codec, const int32_t* ids, const float* weights,
@@ -373,6 +499,16 @@ static void run_moe_codec(
 #if defined(RVV_TARGET_EVB2)
   const bool expand_down_rows =
       hidden == moe_hidden && intermediate == moe_intermediate && topk == moe_topk;
+  if (expand_down_rows && workspace == NULL && m >= 2 && m <= 4) {
+    // The standalone paired API may include duplicate expert IDs.
+    long g = 0;
+    while (g < groups && offsets[g + 1] - offsets[g] <= m) ++g;
+    if (g == groups) {
+      run_small_moe_codec(x, w2, codec, ids, weights, output, act, expert_output,
+                          row_order, offsets, groups, m, shared);
+      return;
+    }
+  }
 #else
   const bool expand_down_rows = false;
 #endif
@@ -537,41 +673,9 @@ static void run_moe_codec(
           continue;
         }
         if (count <= codec_group_limit) {
-          for (long channel = col; channel < col + tile; ++channel) {
-            const long index = expert_start + channel;
-            const PackedRow g = rvv_codec_row(&codec->gate_up, index, hidden);
-            const PackedRow u = rvv_codec_row(&codec->gate_up, index + intermediate,
-                                             hidden);
-            const bool reuse = stage_gate_rows && count >= 3;
-            if (reuse) {
-              unpack_codec_row(g, hidden, gate_row);
-              unpack_codec_row(u, hidden, up_row);
-            }
-            for (long row = begin; row < end; row += 2) {
-              const long r0 = row_order[row];
-              const __bf16* x0 = x + (r0 / topk) * hidden;
-              if (row + 1 < end) {
-                const long r1 = row_order[row + 1];
-                const __bf16* x1 = x + (r1 / topk) * hidden;
-                float g0, g1, u0, u1;
-                if (reuse) {
-                  dot_bf16_pair(x0, x1, gate_row, hidden, tile, &g0, &g1);
-                  dot_bf16_pair(x0, x1, up_row, hidden, tile, &u0, &u1);
-                } else {
-                  dot_bf16_pair_12(x0, x1, g, hidden, &g0, &g1);
-                  dot_bf16_pair_12(x0, x1, u, hidden, &u0, &u1);
-                }
-                act[r0 * intermediate + channel] = swiglu(g0, u0);
-                act[r1 * intermediate + channel] = swiglu(g1, u1);
-              } else {
-                const float gate = reuse ? dot_bf16(x0, gate_row, hidden, tile)
-                                         : dot_bf16_12(x0, g, hidden);
-                const float up = reuse ? dot_bf16(x0, up_row, hidden, tile)
-                                       : dot_bf16_12(x0, u, hidden);
-                act[r0 * intermediate + channel] = swiglu(gate, up);
-              }
-            }
-          }
+          codec_gate_channels(x, codec, act, row_order, begin, end, hidden,
+                              intermediate, topk, expert_start, col,
+                              stage_gate_rows, gate_row, up_row);
           continue;
         }
         // Reuse the original BF16 weight row from cache across token pairs.
@@ -619,38 +723,9 @@ static void run_moe_codec(
       }
       const int compressed_down =
           codec->down.headers != NULL && count <= codec_group_limit;
-      // Expand the row once before the paired FP32 dot. Compressed paired
-      // dots can intermittently write a wrong value on EVB2, at any batch size.
-      const bool stage_down = compressed_down && expand_down_rows && count >= 2;
-      const bool use_codec_dot = compressed_down && !stage_down;
-      for (long channel = col; channel < col + tile; ++channel) {
-        const long index = expert_start + channel;
-        const PackedRow packed = compressed_down
-            ? rvv_codec_row(&codec->down, index, intermediate)
-            : (PackedRow){0};
-        // Stage the BF16 row once and share it across all routed activations.
-        // This keeps codec expansion outside the paired FP32 dot on EVB2.
-        if (stage_down) unpack_codec_row(packed, intermediate, down_row);
-        const __bf16* weight = stage_down ? down_row : w2 + index * intermediate;
-        for (long row = begin; row < end; row += 2) {
-          const long r0 = row_order[row];
-          const float* a0 = act + r0 * intermediate;
-          float* y0 = expert_output + r0 * hidden + channel;
-          if (row + 1 < end) {
-            const long r1 = row_order[row + 1];
-            const float* a1 = act + r1 * intermediate;
-            float* y1 = expert_output + r1 * hidden + channel;
-            if (use_codec_dot) {
-              dot_mixed_pair_12(a0, a1, packed, intermediate, y0, y1);
-            } else {
-              dot_mixed_pair(a0, a1, weight, intermediate, tile, y0, y1);
-            }
-          } else {
-            *y0 = use_codec_dot ? dot_mixed_12(a0, packed, intermediate)
-                                 : dot_mixed(a0, weight, intermediate, tile);
-          }
-        }
-      }
+      codec_down_channels(act, w2, codec, expert_output, row_order, begin, end,
+                          hidden, intermediate, expert_start, col, compressed_down,
+                          expand_down_rows, down_row);
     }
 
     merge_expert_output(expert_output, weights, output, m, hidden, topk, shared);
