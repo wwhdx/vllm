@@ -703,6 +703,10 @@ static inline void decode_step(const float* q, const float* k,
   const vfloat32m4_t delta = __riscv_vfmul_vf_f32m4(
       __riscv_vfsub_vv_f32m4(v, prediction, vl), beta, vl);
   vfloat32m4_t result = zero;
+  // The default eight-way unroll spills m4 state vectors on EVB2.
+#if defined(RVV_TARGET_EVB2) && defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
   for (long j = 0; j < width; ++j) {
     float* row = state + j * state_row_stride;
     const vfloat32m4_t correction = __riscv_vfmul_vf_f32m4(delta, k[j], vl);

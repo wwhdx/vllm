@@ -12,6 +12,41 @@
 #endif
 
 #if defined(__riscv_zvbb)
+// The EVB2 codec dispatch below guarantees K is a multiple of 128 and
+// tile == 16. Keep FP32 sums live across chunks. A fixed row count removes
+// the per-K row tests without keeping two full decoded blocks in registers.
+static inline __attribute__((always_inline)) void linear_codec_small(
+    const __bf16* x, PackedRow encoded, __bf16* out, long rows, long k,
+    long n, __bf16* decoded) {
+  vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(0.0f, 16);
+  vfloat32m4_t c1 = c0, c2 = c0, c3 = c0;
+  const uint8_t* src = encoded.payload;
+  for (long j = 0; j < k; j += 128) {
+    src = unpack_codec_blocks(encoded.headers + j * 16 / RVV_CODEC_BLOCK,
+                              src, 128 * 16, decoded, false);
+#pragma clang loop unroll_count(4)
+    for (long i = 0; i < 128; ++i) {
+      const vbfloat16m2_t w = __riscv_vle16_v_bf16m2(decoded + i * 16, 16);
+      c0 = __riscv_vfwmaccbf16_vf_f32m4(c0, x[j + i], w, 16);
+      c1 = __riscv_vfwmaccbf16_vf_f32m4(c1, x[k + j + i], w, 16);
+      if (rows >= 3) {
+        c2 = __riscv_vfwmaccbf16_vf_f32m4(c2, x[2 * k + j + i], w, 16);
+      }
+      if (rows == 4) {
+        c3 = __riscv_vfwmaccbf16_vf_f32m4(c3, x[3 * k + j + i], w, 16);
+      }
+    }
+  }
+  __riscv_vse16_v_bf16m2(out, __riscv_vfncvtbf16_f_f_w_bf16m2(c0, 16), 16);
+  __riscv_vse16_v_bf16m2(out + n, __riscv_vfncvtbf16_f_f_w_bf16m2(c1, 16), 16);
+  if (rows >= 3) {
+    __riscv_vse16_v_bf16m2(out + 2 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c2, 16), 16);
+  }
+  if (rows == 4) {
+    __riscv_vse16_v_bf16m2(out + 3 * n, __riscv_vfncvtbf16_f_f_w_bf16m2(c3, 16), 16);
+  }
+}
+
 static inline void linear_codec_tile(
     const __bf16* x, PackedRow encoded, __bf16* output, long batch, long k,
     long n, long block_k, __bf16* decoded) {
@@ -76,8 +111,22 @@ static inline void linear_tile(const __bf16* x, const __bf16* weight,
   } else {
 #if defined(__riscv_zvbb)
     if (encoded != NULL && codec_block_k) {
-      linear_codec_tile(x, rvv_codec_row(encoded, col / tile, k * tile),
-                        output + col, batch, k, n, codec_block_k, decoded);
+      const PackedRow row = rvv_codec_row(encoded, col / tile, k * tile);
+      if (tile == 16 && codec_block_k == 128 && k % 128 == 0) {
+        switch (batch) {
+          case 2:
+            linear_codec_small(x, row, output + col, 2, k, n, decoded);
+            return;
+          case 3:
+            linear_codec_small(x, row, output + col, 3, k, n, decoded);
+            return;
+          case 4:
+            linear_codec_small(x, row, output + col, 4, k, n, decoded);
+            return;
+        }
+      }
+      linear_codec_tile(x, row, output + col, batch, k, n, codec_block_k,
+                        decoded);
       return;
     }
     const __bf16* packed = packed_bf16_tile(weight, encoded, col / tile, k * tile, decoded);
@@ -206,7 +255,8 @@ static int gdn_decode_layer(
 #if defined(RVV_TARGET_EVB2)
         // V156 reduced B64 projection and convolution from ~2.73 to
         // ~2.45 ms per layer. Reuse the four taps across request rows.
-        if (batch >= 32 && tile == 16) {
+        // Batch small rows before the scalar FP32 SiLU loop as well.
+        if ((batch <= 4 || batch >= 32) && tile == 16) {
           rvv_gdn_conv_decode_rows_bf16(
               projected + col, conv_weight + 4 * col,
               conv_cache + col * channel_stride, slots, batch, projected_dim,
