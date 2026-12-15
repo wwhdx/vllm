@@ -31,6 +31,8 @@ extern "C" void cpu_attn_rvv_bf16_qk(const float* query, const void* key,
                                      int32_t depth, int64_t lda, int64_t ldb,
                                      int64_t ldc);
     #if __riscv_v_min_vlen == 128
+extern "C" void cpu_attn_rvv_bf16_qk2(const float* query, const void* key,
+                                      float* logits, int64_t lda, int64_t ldc);
 extern "C" void cpu_attn_rvv_bf16_pv2(const float* probability,
                                       const void* value, float* output,
                                       int32_t depth, int64_t lda, int64_t ldb,
@@ -278,6 +280,13 @@ class TileGemmRVV {
           }
           return;
         }
+        if constexpr (k_size == 256 && BLOCK_SIZE_ALIGNMENT == 32) {
+          if (m_size == 2 && ldb == 32 && !accum_c && !qk_bf16 &&
+              __riscv_vlenb() == 16 && cpu_has_rvv_bf16_fma()) {
+            cpu_attn_rvv_bf16_qk2(a_tile, b_tile, c_tile, lda, ldc);
+            return;
+          }
+        }
     #endif
         if (qk_bf16 && !accum_c) {
           cpu_attn_rvv_bf16_qk(a_tile, b_tile, c_tile, m_size,
@@ -386,9 +395,9 @@ class AttentionImpl<ISA::RVV, scalar_t, head_dim, kv_cache_scalar_t> {
     #if __riscv_v_min_vlen == 128
         if (packed_query != nullptr) {
           const auto narrow = __riscv_vnsrl_wx_u16m2(raw, 16, vl);
-          __riscv_vse16_v_bf16m2(
-              static_cast<__bf16*>(packed_query) + i,
-              __riscv_vreinterpret_v_u16m2_bf16m2(narrow), vl);
+          __riscv_vse16_v_bf16m2(static_cast<__bf16*>(packed_query) + i,
+                                 __riscv_vreinterpret_v_u16m2_bf16m2(narrow),
+                                 vl);
         }
     #endif
       }
@@ -447,7 +456,7 @@ class AttentionImpl<ISA::RVV, scalar_t, head_dim, kv_cache_scalar_t> {
     // Keep small KV writes on the calling thread to avoid a team launch.
     const int64_t elements = token_num * head_num * head_dim;
     const int64_t key_pitch = tiled_kv ? BlockSizeAlignment : block_size;
-  #pragma omp parallel for collapse(2) if(elements > 1024)
+  #pragma omp parallel for collapse(2) if (elements > 1024)
     for (int64_t token_idx = 0; token_idx < token_num; ++token_idx) {
       for (int64_t head_idx = 0; head_idx < head_num; ++head_idx) {
         const int64_t pos = slot_mapping[token_idx];
@@ -478,18 +487,16 @@ class AttentionImpl<ISA::RVV, scalar_t, head_dim, kv_cache_scalar_t> {
                 vl = __riscv_vsetvl_e32m2(head_dim - i);
                 vfloat32m2_t v = __riscv_vle32_v_f32m2(
                     reinterpret_cast<const float*>(key_start_ptr + i), vl);
-                __riscv_vsse32_v_f32m2(
-                    reinterpret_cast<float*>(key_cache_start_ptr +
-                                             i * key_pitch),
-                    byte_stride, v, vl);
+                __riscv_vsse32_v_f32m2(reinterpret_cast<float*>(
+                                           key_cache_start_ptr + i * key_pitch),
+                                       byte_stride, v, vl);
               } else {
                 vl = __riscv_vsetvl_e16m1(head_dim - i);
                 vuint16m1_t v = __riscv_vle16_v_u16m1(
                     reinterpret_cast<const uint16_t*>(key_start_ptr + i), vl);
-                __riscv_vsse16_v_u16m1(
-                    reinterpret_cast<uint16_t*>(key_cache_start_ptr +
-                                                i * key_pitch),
-                    byte_stride, v, vl);
+                __riscv_vsse16_v_u16m1(reinterpret_cast<uint16_t*>(
+                                           key_cache_start_ptr + i * key_pitch),
+                                       byte_stride, v, vl);
               }
               i += vl;
             }
@@ -499,13 +506,14 @@ class AttentionImpl<ISA::RVV, scalar_t, head_dim, kv_cache_scalar_t> {
           const scalar_t* value_start_ptr = value +
                                             token_idx * value_token_num_stride +
                                             head_idx * value_head_num_stride;
-          scalar_t* value_cache_start_ptr =
-              value_cache + block_idx * num_blocks_stride +
-              head_idx * cache_head_num_stride;
+          scalar_t* value_cache_start_ptr = value_cache +
+                                            block_idx * num_blocks_stride +
+                                            head_idx * cache_head_num_stride;
           if (tiled_kv) {
             for (int64_t col = 0; col < head_dim; col += RvvTiledValueWidth) {
               auto* dest = value_cache_start_ptr + tile_offset +
-                           col * BlockSizeAlignment + tile_lane * RvvTiledValueWidth;
+                           col * BlockSizeAlignment +
+                           tile_lane * RvvTiledValueWidth;
               std::memcpy(dest, value_start_ptr + col,
                           RvvTiledValueWidth * sizeof(scalar_t));
             }
