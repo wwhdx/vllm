@@ -363,10 +363,10 @@ static inline void codec_gate_channels(
     const __bf16* x, const rvv_expert_codec* codec, float* act,
     const int64_t* row_order, long begin, long end, long hidden,
     long intermediate, long topk, long expert_start, long col,
-    bool stage_gate_rows, __bf16* gate_row, __bf16* up_row) {
+    long width, bool stage_gate_rows, __bf16* gate_row, __bf16* up_row) {
   const long tile = 16, count = end - begin;
   const bool reuse = stage_gate_rows && count >= 3;
-  for (long channel = col; channel < col + tile; ++channel) {
+  for (long channel = col; channel < col + width; ++channel) {
     const long index = expert_start + channel;
     const PackedRow g = rvv_codec_row(&codec->gate_up, index, hidden);
     const PackedRow u = rvv_codec_row(&codec->gate_up, index + intermediate,
@@ -454,31 +454,48 @@ static void run_small_moe_codec(
     const int32_t* ids, const float* weights, __bf16* output, float* act,
     float* expert_output, const int64_t* order, const int64_t* offsets,
     long groups, long m, const MoeSharedOutput* shared) {
-  enum { tile = 16, up_tiles = moe_intermediate / tile,
-         down_tiles = moe_hidden / tile };
+  enum { tile = 16, down_tiles = moe_hidden / tile };
 #pragma omp parallel
   {
     _Alignas(64) __bf16 gate[moe_hidden], up[moe_hidden], down[moe_intermediate];
-#pragma omp for schedule(static, 1)
-    for (long unit = 0; unit < groups * up_tiles; ++unit) {
-      const long group = unit / up_tiles;
+    const long team = omp_get_num_threads(), worker = omp_get_thread_num();
+    // On 31 workers, 512 output channels give 16 or 17 per worker.
+    // Rotate the extra work so totals differ by at most one channel.
+    const long up_base = moe_intermediate / team;
+    const long up_extra = moe_intermediate % team;
+    long up_slot = worker;
+    for (long group = 0; group < groups; ++group) {
       const long begin = offsets[group], end = offsets[group + 1];
       const long expert = ids[order[begin]];
+      const long count = up_base + (up_slot < up_extra);
+      const long first =
+          up_slot * up_base + (up_slot < up_extra ? up_slot : up_extra);
       codec_gate_channels(x, codec, act, order, begin, end, moe_hidden,
                           moe_intermediate, moe_topk, expert * 2 * moe_intermediate,
-                          unit % up_tiles * tile, true, gate, up);
+                          first, count, true, gate, up);
+      up_slot -= up_extra;
+      if (up_slot < 0) up_slot += team;
     }
-    // A down row is one quarter as long as a gate or up row.
-#pragma omp for schedule(static, 4)
-    for (long unit = 0; unit < groups * down_tiles; ++unit) {
-      const long group = unit / down_tiles;
+#pragma omp barrier
+    // Keep 16-channel W2 output tiles intact. On 31 workers each
+    // contiguous range holds four or five tiles instead of four or eight.
+    const long down_base = down_tiles / team, down_extra = down_tiles % team;
+    long down_slot = worker;
+    for (long group = 0; group < groups; ++group) {
       const long begin = offsets[group], end = offsets[group + 1];
       const long expert = ids[order[begin]];
-      codec_down_channels(act, w2, codec, expert_output, order, begin, end,
-                          moe_hidden, moe_intermediate, expert * moe_hidden,
-                          unit % down_tiles * tile, codec->down.headers != NULL,
-                          true, down);
+      const long count = down_base + (down_slot < down_extra);
+      const long first =
+          down_slot * down_base + (down_slot < down_extra ? down_slot : down_extra);
+      for (long t = first; t < first + count; ++t) {
+        codec_down_channels(act, w2, codec, expert_output, order, begin, end,
+                            moe_hidden, moe_intermediate, expert * moe_hidden,
+                            t * tile, codec->down.headers != NULL, true, down);
+      }
+      down_slot -= down_extra;
+      if (down_slot < 0) down_slot += team;
     }
+#pragma omp barrier
     merge_expert_output(expert_output, weights, output, m, moe_hidden,
                         moe_topk, shared);
   }
@@ -674,7 +691,7 @@ static void run_moe_codec(
         }
         if (count <= codec_group_limit) {
           codec_gate_channels(x, codec, act, row_order, begin, end, hidden,
-                              intermediate, topk, expert_start, col,
+                              intermediate, topk, expert_start, col, tile,
                               stage_gate_rows, gate_row, up_row);
           continue;
         }
@@ -860,30 +877,58 @@ static int project_shared_batch_parallel(
 
 #pragma omp parallel reduction(&& : ok)
   {
-    // Vectorize the one-column GEMM across requests. Each lane visits K in
-    // order, and the other projections share this team.
-#pragma omp for schedule(static) nowait
-    for (long row = 0; row < batch; row += gate_rows) {
-      const size_t rows = batch - row < gate_rows ? batch - row : gate_rows;
-      shared_gate_rows_bf16(x + row * moe_hidden, shared_gate, gate + row, rows);
-    }
-#pragma omp for collapse(2) schedule(static)
-    for (long row = 0; row < batch; row += rows_per_tile) {
-      for (long job = 0; job < router_tiles + up / tile; ++job) {
-        const long rows = batch - row < rows_per_tile ? batch - row : rows_per_tile;
-        const bool router = job < router_tiles;
-        const __bf16* weight = router ? router_weight : shared_w13;
-        const long n = router ? moe_experts : up;
-        __bf16* output = router ? logits : gate_up;
-        const long col = (router ? job : job - router_tiles) * tile;
-        gemm_bf16_tile(x + row * moe_hidden, weight, output + row * n, rows,
-                      moe_hidden, n, col, tile);
+    // One worker computes the serial gate chain beside 80 projection
+    // tiles. After activation, reserve one worker per router call without
+    // increasing the maximum number of shared W2 tiles per worker.
+    const long team = omp_get_num_threads(), worker = omp_get_thread_num();
+    const long tiles = moe_hidden / tile;
+    const long down_workers = team - batch;
+    const bool overlap = batch <= gate_rows && team >= 30 &&
+                         ((tiles + team - 1) / team) * down_workers >= tiles;
+    if (overlap) {
+      if (worker == 0) {
+        shared_gate_rows_bf16(x, shared_gate, gate, batch);
+      } else {
+        for (long job = worker - 1; job < router_tiles + up / tile;
+             job += team - 1) {
+          const bool router = job < router_tiles;
+          const __bf16* weight = router ? router_weight : shared_w13;
+          const long n = router ? moe_experts : up;
+          __bf16* output = router ? logits : gate_up;
+          const long col = (router ? job : job - router_tiles) * tile;
+          gemm_bf16_tile(x, weight, output, batch, moe_hidden, n, col, tile);
+        }
       }
-    }
+#pragma omp barrier
+    } else {
+      // Vectorize the one-column GEMM across requests. Each lane visits K in
+      // order, and the other projections share this team.
 #pragma omp for schedule(static) nowait
-    for (long row = 0; row < batch; ++row) {
-      ok &= route(logits + row * moe_experts, ids + row * moe_topk,
-                  weights + row * moe_topk, moe_experts, moe_topk, fp32_router) != 0;
+      for (long row = 0; row < batch; row += gate_rows) {
+        const size_t rows = batch - row < gate_rows ? batch - row : gate_rows;
+        shared_gate_rows_bf16(x + row * moe_hidden, shared_gate, gate + row,
+                              rows);
+      }
+#pragma omp for collapse(2) schedule(static)
+      for (long row = 0; row < batch; row += rows_per_tile) {
+        for (long job = 0; job < router_tiles + up / tile; ++job) {
+          const long rows =
+              batch - row < rows_per_tile ? batch - row : rows_per_tile;
+          const bool router = job < router_tiles;
+          const __bf16* weight = router ? router_weight : shared_w13;
+          const long n = router ? moe_experts : up;
+          __bf16* output = router ? logits : gate_up;
+          const long col = (router ? job : job - router_tiles) * tile;
+          gemm_bf16_tile(x + row * moe_hidden, weight, output + row * n, rows,
+                        moe_hidden, n, col, tile);
+        }
+      }
+#pragma omp for schedule(static) nowait
+      for (long row = 0; row < batch; ++row) {
+        ok &= route(logits + row * moe_experts, ids + row * moe_topk,
+                    weights + row * moe_topk, moe_experts, moe_topk,
+                    fp32_router) != 0;
+      }
     }
 #pragma omp for schedule(static)
     for (long i = 0; i < batch * moe_intermediate; ++i) {
@@ -891,13 +936,28 @@ static int project_shared_batch_parallel(
       shared_act[i] = (__bf16)((float)silu[bf16_bits(gate_up[pos])] *
                                (float)gate_up[pos + moe_intermediate]);
     }
+    if (overlap) {
+      if (worker < batch) {
+        const long row = worker;
+        ok &= route(logits + row * moe_experts, ids + row * moe_topk,
+                    weights + row * moe_topk, moe_experts, moe_topk,
+                    fp32_router) != 0;
+      } else {
+        for (long t = worker - batch; t < tiles; t += down_workers) {
+          gemm_bf16_tile(shared_act, shared_w2, shared_out, batch,
+                         moe_intermediate, moe_hidden, t * tile, tile);
+        }
+      }
+    } else {
 #pragma omp for collapse(2) schedule(static) nowait
-    for (long row = 0; row < batch; row += rows_per_tile) {
-      for (long col = 0; col < moe_hidden; col += tile) {
-        const long rows = batch - row < rows_per_tile ? batch - row : rows_per_tile;
-        gemm_bf16_tile(shared_act + row * moe_intermediate, shared_w2,
-                      shared_out + row * moe_hidden, rows, moe_intermediate,
-                      moe_hidden, col, tile);
+      for (long row = 0; row < batch; row += rows_per_tile) {
+        for (long col = 0; col < moe_hidden; col += tile) {
+          const long rows =
+              batch - row < rows_per_tile ? batch - row : rows_per_tile;
+          gemm_bf16_tile(shared_act + row * moe_intermediate, shared_w2,
+                        shared_out + row * moe_hidden, rows, moe_intermediate,
+                        moe_hidden, col, tile);
+        }
       }
     }
   }
