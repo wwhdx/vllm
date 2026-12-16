@@ -167,6 +167,78 @@ bool pack_query(const PaccAttentionRequest& attn, const QueryBlock& block,
   return __riscv_vfirst_m_b4(invalid, Width) < 0;
 }
 
+// Each 32-key stripe holds two rows per X390 register. For every eight
+// rows, vslideup joins the even rows and tail-undisturbed vslidedown
+// joins the odd rows, giving two contiguous stores in matrix_row order.
+// Check max(|x|) and min(|x|-1) over the *original* BF16 bits. Unsigned
+// subtraction maps both signs of zero to 0xffff for the lower bound.
+template <bool Validate>
+inline bool pack_key_pair(const uint16_t* left, const uint16_t* right,
+                          uint16_t* dst) {
+  static_assert(Width == 256 && Tile == 64 && SoftmaxKeys == 32);
+  static_assert(MinMagnitude > 0);
+  long loops = Width / 8, length, bad;
+  asm volatile(
+      R"(
+        .if %[check]
+          vsetvli %[length], zero, e16, m4, ta, ma
+          vmv.v.i v24, 0
+          vmv.v.i v28, -1
+        .endif
+        1:
+        vl4re16.v v0, (%[left])
+        addi %[left], %[left], 512
+        vl4re16.v v8, (%[right])
+        addi %[right], %[right], 512
+        .if %[check]
+          vsetvli %[length], zero, e16, m4, ta, ma
+          vand.vx v4, v0, %[mag]
+          vand.vx v12, v8, %[mag]
+          vmaxu.vv v24, v24, v4
+          vadd.vi v4, v4, -1
+          vmaxu.vv v24, v24, v12
+          vadd.vi v12, v12, -1
+          vminu.vv v28, v28, v4
+          vminu.vv v28, v28, v12
+        .endif
+        vmv4r.v v16, v0
+        vsetvli %[length], zero, e16, m1, ta, ma
+        vslideup.vx v16, v8, %[vl]
+        vslideup.vx v17, v9, %[vl]
+        vslideup.vx v18, v10, %[vl]
+        vslideup.vx v19, v11, %[vl]
+        vs4r.v v16, (%[dst])
+        addi %[dst], %[dst], 512
+        vsetvli zero, %[vl], e16, m1, tu, ma
+        vslidedown.vx v8, v0, %[vl]
+        vslidedown.vx v9, v1, %[vl]
+        vslidedown.vx v10, v2, %[vl]
+        vslidedown.vx v11, v3, %[vl]
+        vs4r.v v8, (%[dst])
+        addi %[dst], %[dst], 512
+        addi %[loops], %[loops], -1
+        bnez %[loops], 1b
+        .if %[check]
+          vsetvli %[length], zero, e16, m4, ta, ma
+          vmsgtu.vx v0, v24, %[high]
+          vmsltu.vx v1, v28, %[low]
+          vmor.mm v0, v0, v1
+          vfirst.m %[bad], v0
+        .endif
+      )"
+      : [left] "+&r"(left), [right] "+&r"(right), [dst] "+&r"(dst),
+        [loops] "+&r"(loops), [length] "=&r"(length), [bad] "=&r"(bad)
+      : [check] "i"(Validate), [vl] "r"(SoftmaxKeys),
+        [mag] "r"(Validate ? 0x7fff : 0),
+        [high] "r"(Validate ? MaxMagnitude : 0),
+        [low] "r"(Validate ? MinMagnitude - 1 : 0)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+        "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v24",
+        "v25", "v26", "v27", "v28", "v29", "v30", "v31", "vl", "vtype",
+        "memory");
+  return !Validate || bad < 0;
+}
+
 template <bool Validate>
 bool pack_key(const PaccAttentionRequest& attn, const QueryBlock& block,
               Panel& panel, int first, int count, bool tiled_kv) {
@@ -188,6 +260,19 @@ bool pack_key(const PaccAttentionRequest& attn, const QueryBlock& block,
       const uint16_t* page =
           attn.key + attn.pages[pos / attn.page_size] * attn.cache_stride +
           head + offset;
+      if (pitch == SoftmaxKeys && take == SoftmaxKeys && keys == Tile &&
+          copied == 0 && __riscv_vlenb() == 128) {
+        // Stripes can straddle nonconsecutive physical pages.
+        const uint16_t* second =
+            page_offset + SoftmaxKeys == attn.page_size
+                ? attn.key +
+                      attn.pages[pos / attn.page_size + 1] * attn.cache_stride +
+                      head
+                : page + SoftmaxKeys * Width;
+        valid &= pack_key_pair<Validate>(page, second, panel.key[half]);
+        copied += Tile;
+        continue;
+      }
       if constexpr (!Validate) {
         // A full X390 register holds two contiguous rows. Store the low then
         // high halves of each group of four registers in matrix_row order.
