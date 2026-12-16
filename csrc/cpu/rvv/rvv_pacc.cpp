@@ -920,21 +920,42 @@ inline void store_projection_input_columns(uint16_t* block, vuint16m1x8_t values
 
 constexpr int kProjectionPackDepth = 128;
 
-template <bool paired, int depth>
-inline void transpose_projection_block(const uint16_t* input, uint16_t* packed, int rows) {
+template <bool paired, int depth, bool grouped = false>
+inline void transpose_projection_block(const uint16_t* input, uint16_t* packed,
+                                       int rows) {
   if (rows < kTile) std::fill_n(packed, kProjectionPackDepth * kTile, uint16_t{0});
   for (int r = 0, vl; r < rows; r += vl) {
     vl = __riscv_vsetvl_e16m1(rows - r);
     const auto* src = input + size_t(r) * depth;
-    for (int i = 0; i < kProjectionPackDepth; i += 8) {
-      const auto v = __riscv_vlsseg8e16_v_u16m1x8(src + i, depth * sizeof(uint16_t), vl);
-      store_projection_input_columns<paired>(packed + r + i * kTile, v, vl);
+    if constexpr (grouped) {
+      static_assert(paired && depth == kWideDepth);
+      // Load all four segments of each 64-byte source row before storing
+      // the transposed data. Four groups of eight consume all 32 registers.
+      static_assert(kProjectionPackDepth % 32 == 0);
+      for (int i = 0; i < kProjectionPackDepth; i += 32) {
+        constexpr int stride = depth * sizeof(uint16_t);
+        const auto a = __riscv_vlsseg8e16_v_u16m1x8(src + i, stride, vl);
+        const auto b = __riscv_vlsseg8e16_v_u16m1x8(src + i + 8, stride, vl);
+        const auto c = __riscv_vlsseg8e16_v_u16m1x8(src + i + 16, stride, vl);
+        const auto d = __riscv_vlsseg8e16_v_u16m1x8(src + i + 24, stride, vl);
+        auto* dst = packed + r + i * kTile;
+        store_projection_input_columns<true>(dst, a, vl);
+        store_projection_input_columns<true>(dst + 8 * kTile, b, vl);
+        store_projection_input_columns<true>(dst + 16 * kTile, c, vl);
+        store_projection_input_columns<true>(dst + 24 * kTile, d, vl);
+      }
+    } else {
+      for (int i = 0; i < kProjectionPackDepth; i += 8) {
+        const auto v =
+            __riscv_vlsseg8e16_v_u16m1x8(src + i, depth * sizeof(uint16_t), vl);
+        store_projection_input_columns<paired>(packed + r + i * kTile, v, vl);
+      }
     }
   }
 }
 
 // Transpose cache-sized input blocks directly into their SDK or XSfmm layout.
-template <bool paired>
+template <bool paired, bool grouped = false>
 void pack_output_projection_input(const uint16_t* input, uint16_t* output,
                                   int rows, __bf16* touch = nullptr) {
 #pragma omp parallel for collapse(2) schedule(static)
@@ -948,7 +969,7 @@ void pack_output_projection_input(const uint16_t* input, uint16_t* output,
         }
         if (first_row + count == rows) touch[size_t(rows) * kWideColumns - 1] = 0;
       }
-      transpose_projection_block<paired, kWideDepth>(
+      transpose_projection_block<paired, kWideDepth, grouped>(
           input + size_t(first_row) * kWideDepth + first_k,
           output + size_t(first_row) * kWideDepth + first_k * kTile, count);
     }
@@ -1334,6 +1355,33 @@ __attribute__((always_inline)) inline void accumulate_projection_four_columns(
 
 #undef LOAD_PROJECTION_K
 
+// Store all four adjacent tiles in a single row pass.
+__attribute__((always_inline)) inline void store_wide_projection(__bf16* out,
+                                                                 int rows) {
+  long c0 = 0, c1 = 4L << 27, c2 = 8L << 27, c3 = 12L << 27;
+  asm volatile(
+      PROJECTION_XSFMM_BEGIN
+      "1:\n"
+      "sf.vsettnt zero, %[edge], e32, w1\n"
+      "sf.vtmv.v.t v0, %[c0]\nsf.vtmv.v.t v8, %[c1]\n"
+      "sf.vtmv.v.t v16, %[c2]\nsf.vtmv.v.t v24, %[c3]\n"
+      "vsetvli zero, %[edge], e16, m1, ta, ma\n"
+      "vfncvtbf16.f.f.w v4, v0\nvfncvtbf16.f.f.w v5, v8\n"
+      "vfncvtbf16.f.f.w v6, v16\nvfncvtbf16.f.f.w v7, v24\n"
+      "vs4r.v v4, (%[out])\n"
+      "addi %[c0], %[c0], 1\naddi %[c1], %[c1], 1\n"
+      "addi %[c2], %[c2], 1\naddi %[c3], %[c3], 1\n"
+      "add %[out], %[out], %[stride]\n"
+      "addi %[rows], %[rows], -1\nbnez %[rows], 1b\n" PROJECTION_XSFMM_END
+      : [out] "+&r"(out), [c0] "+&r"(c0), [c1] "+&r"(c1), [c2] "+&r"(c2),
+        [c3] "+&r"(c3), [rows] "+&r"(rows)
+      : [edge] "r"(kTile), [stride] "r"(size_t(kWideColumns) * sizeof(__bf16))
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+        "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20",
+        "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30",
+        "v31", "vl", "vtype", "memory");
+}
+
 template <bool last, bool carry = false>
 __attribute__((always_inline)) inline void wide_multiply_row(
     const WideProjectionMessage& job, const uint16_t* a, const uint16_t* b,
@@ -1355,8 +1403,7 @@ __attribute__((always_inline)) inline void wide_multiply_row(
   accumulate_projection_four_columns<!last>(a, b);
   if constexpr (last) {
     auto* out = job.output + size_t(row) * kWideColumns + col;
-    store_paired_projection(out, kWideColumns, rows, 0);
-    store_paired_projection(out + kWidth, kWideColumns, rows, 8L << 27);
+    store_wide_projection(out, rows);
   } else if constexpr (!carry) {
     transfer_projection_tiles<false>(partial, rows, 0);
     transfer_projection_tiles<false>(partial + kWidth * rows, rows, 8L << 27);
@@ -2641,7 +2688,13 @@ extern "C" void rvv_pacc_gemm_bf16(const Devices* devices, const uint16_t* x,
     // Keep the column partitions on separate cache lines during direct writes.
     if (m >= kWideProjectionMinRows &&
         device_addresses % PACC_DATA_ALIGN == 0) {
-      pack_output_projection_input<true>(x, packed_x, m, out);
+      // Group loads for long P870 transposes only. The smaller panels
+      // retain the original load/store schedule.
+      if (m >= 2048) {
+        pack_output_projection_input<true, true>(x, packed_x, m, out);
+      } else {
+        pack_output_projection_input<true>(x, packed_x, m, out);
+      }
       launch_wide_projection(*devices, packed_x, weight, out, fp32, m);
       return;
     }
