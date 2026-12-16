@@ -339,6 +339,58 @@ bool pack_key(const PaccAttentionRequest& attn, const QueryBlock& block,
   return valid;
 }
 
+// Load two groups of 256 values together. Interleave their conversions
+// and defer the scalar validity check until the end of this stripe.
+template <bool Validate, bool Fp16>
+inline bool pack_value_stripe(const __bf16* input, void* out) {
+  static_assert(SoftmaxKeys == 32 && Width == 256);
+  constexpr int elements = SoftmaxKeys * (Width / 2);
+  // BF16 0x4780 is 65536, 0x7f80 is infinity. The shifted bits below
+  // discard the sign before comparing against the first invalid value.
+  constexpr int limit = (Fp16 ? 0x4780 : 0x7f80) << 1;
+  long n, bad, loops = elements / 512;
+  asm volatile(R"(
+          vsetvli %[n], zero, e16, m4, ta, ma
+          .if %[check]
+            vmv.v.i v12, 0
+          .endif
+          1:
+          vl8re16.v v0, (%[input])
+          addi %[input], %[input], 1024
+          .if %[fp]
+            vfwcvtbf16.f.f.v v16, v0
+            vfwcvtbf16.f.f.v v24, v4
+          .endif
+          .if %[check]
+            vsll.vi v8, v0, 1
+            vmaxu.vv v12, v8, v12
+            vsll.vi v8, v4, 1
+            vmaxu.vv v12, v8, v12
+          .endif
+          .if %[fp]
+            vfncvt.f.f.w v0, v16
+            vfncvt.f.f.w v4, v24
+          .endif
+          vs8r.v v0, (%[out])
+          addi %[out], %[out], 1024
+          addi %[loops], %[loops], -1
+          bnez %[loops], 1b
+          .if %[check]
+            vmsgtu.vx v0, v12, %[threshold]
+            vfirst.m %[bad], v0
+          .endif
+        )"
+               : [input] "+&r"(input), [out] "+&r"(out), [loops] "+&r"(loops),
+                 [n] "=&r"(n), [bad] "=&r"(bad)
+               : [check] "i"(Validate), [fp] "i"(Fp16),
+                 [threshold] "r"(Validate ? limit - 1 : 0)
+               : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
+                 "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18",
+                 "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+                 "v28", "v29", "v30", "v31", "vl", "vtype", "memory");
+  return !Validate || bad < 0;
+}
+
 template <bool Validate, bool Fp16>
 bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
                       Panel& panel, int first, int count) {
@@ -356,6 +408,12 @@ bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
     for (int half = 0; half < 2; ++half) {
       const auto* src = base + (half * SoftmaxKeys + lane) * Columns;
       const int offset_v = (half * PanelKeys + copied) * Columns;
+      if (take == SoftmaxKeys && __riscv_vlenb() == 128) {
+        void* out = Fp16 ? static_cast<void*>(panel.half_value + offset_v)
+                         : static_cast<void*>(panel.value + offset_v);
+        valid &= pack_value_stripe<Validate, Fp16>(src, out);
+        continue;
+      }
       for (int i = 0, vl; i < take * Columns; i += vl) {
         vl = __riscv_vsetvl_e16m4(take * Columns - i);
         const auto values = __riscv_vle16_v_bf16m4(src + i, vl);
