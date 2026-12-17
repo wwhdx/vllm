@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import ctypes
-import os
-import platform
+"""Qwen3.6-35B-A3B BF16 text adapter for the bundled EVB2 kernels."""
+
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.utils.rvv_profile import RVVProfile, supports_rvv_hardware
+
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
+supports_qwen36_rvv_hardware = supports_rvv_hardware
 RVV_QWEN36_WORKER = "vllm.v1.worker.cpu.rvv.rvv_worker.RVVCPUWorker"
+
+_QWEN36_LAYERS = (["linear_attention"] * 3 + ["full_attention"]) * 10
 
 
 def bundled_qwen36_library_paths() -> tuple[Path, Path]:
@@ -20,60 +24,48 @@ def bundled_qwen36_library_paths() -> tuple[Path, Path]:
     return package / "rvv_qwen36.so", package / "rvv_moe_router.so"
 
 
-def supports_qwen36_rvv_hardware(library: Path) -> bool:
-    if platform.machine() != "riscv64":
-        return False
-    try:
-        cpuinfo = Path("/proc/cpuinfo").read_text()
-        isas = [
-            value.strip().split("_")
-            for key, _, value in (line.partition(":") for line in cpuinfo.splitlines())
-            if key.strip() == "isa" and value
-        ]
-        required = {"zvbb", "zvfbfwma"}
-        if not isas or not all(required.issubset(isa) for isa in isas):
-            return False
-        tile = ctypes.CDLL(str(library)).rvv_bf16_tile
-        tile.argtypes = []
-        tile.restype = ctypes.c_long
-        return tile() == 16
-    except (OSError, AttributeError):
-        return False
-
-
 def supports_qwen36_rvv_model(model: "ModelConfig") -> bool:
     text = model.hf_text_config
+    mm = model.multimodal_config
     return (
         model.architecture == "Qwen3_5MoeForConditionalGeneration"
         and model.runner_type == "generate"
         and model.dtype == torch.bfloat16
         and model.quantization is None
-        and (
-            model.multimodal_config is None
-            or (
-                model.multimodal_config.language_model_only
-                and not model.multimodal_config.enable_mm_embeds
-            )
-        )
-        and text.model_type == "qwen3_5_moe_text"
-        and text.hidden_size == 2048
-        and text.num_experts == 256
-        and text.num_experts_per_tok == 8
-        and text.moe_intermediate_size == 512
-        and text.linear_key_head_dim == text.linear_value_head_dim == 128
-        and text.linear_num_key_heads == 16
-        and text.linear_num_value_heads == 32
-        and text.linear_conv_kernel_dim == 4
+        and (mm is None or (mm.language_model_only and not mm.enable_mm_embeds))
+        and getattr(text, "model_type", None) == "qwen3_5_moe_text"
+        and getattr(text, "hidden_size", None) == 2048
+        and getattr(text, "num_hidden_layers", None) == 40
+        and getattr(text, "layer_types", None) == _QWEN36_LAYERS
+        and getattr(text, "hidden_act", None) == "silu"
+        and getattr(text, "num_attention_heads", None) == 16
+        and getattr(text, "num_key_value_heads", None) == 2
+        and getattr(text, "head_dim", None) == 256
+        and getattr(text, "attn_output_gate", None) is True
+        and getattr(text, "attention_bias", None) is False
+        and getattr(text, "num_experts", None) == 256
+        and getattr(text, "num_experts_per_tok", None) == 8
+        and getattr(text, "moe_intermediate_size", None) == 512
+        and getattr(text, "shared_expert_intermediate_size", None) == 512
+        and getattr(text, "linear_key_head_dim", None) == 128
+        and getattr(text, "linear_value_head_dim", None) == 128
+        and getattr(text, "linear_num_key_heads", None) == 16
+        and getattr(text, "linear_num_value_heads", None) == 32
+        and getattr(text, "linear_conv_kernel_dim", None) == 4
     )
+
+
+_LIBRARY, _ROUTER = bundled_qwen36_library_paths()
+QWEN36 = RVVProfile(
+    name="Qwen3.6-35B-A3B",
+    worker_cls=RVV_QWEN36_WORKER,
+    matches=supports_qwen36_rvv_model,
+    library=_LIBRARY,
+    router=_ROUTER,
+    pacc=_LIBRARY.with_name("rvv_qwen36_pacc.so"),
+    hybrid_cache=True,
+)
 
 
 def bundled_qwen36_available(model: "ModelConfig") -> bool:
-    library, router = bundled_qwen36_library_paths()
-    return (
-        supports_qwen36_rvv_model(model)
-        and library.is_file()
-        and router.is_file()
-        and "RVV_CPU_LIBRARY" not in os.environ
-        and "RVV_MOE_ROUTER_LIBRARY" not in os.environ
-        and supports_qwen36_rvv_hardware(library)
-    )
+    return QWEN36.matches(model) and QWEN36.bundled_available()

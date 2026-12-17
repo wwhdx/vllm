@@ -2319,6 +2319,16 @@ class EngineArgs:
 
         self._check_feature_supported()
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
+        rvv_plan = None
+        if (
+            current_platform.is_cpu()
+            and current_platform.get_cpu_architecture() == CpuArchEnum.RISCV
+        ):
+            from vllm.utils.rvv_registry import resolve_rvv_plan
+
+            rvv_plan = resolve_rvv_plan(self, model_config)
+            self.enable_chunked_prefill = rvv_plan.hybrid_cache
+            self.enable_prefix_caching = rvv_plan.hybrid_cache
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
         layer_types = getattr(model_config.hf_text_config, "layer_types", None)
@@ -2672,26 +2682,12 @@ class EngineArgs:
             target_model_config=model_config,
             target_parallel_config=parallel_config,
         )
-        if (
-            self.enforce_eager is not False
-            and self.compilation_config.mode is None
-            and parallel_config.worker_cls == "auto"
-            and parallel_config.world_size == parallel_config.data_parallel_size == 1
-            and speculative_config is None
-            and self.kv_transfer_config is None
-            and not self.enable_lora
-            and current_platform.is_cpu()
-            and current_platform.get_cpu_architecture() == CpuArchEnum.RISCV
-        ):
-            from vllm.utils.rvv_qwen36 import (
-                RVV_QWEN36_WORKER,
-                bundled_qwen36_available,
+        if rvv_plan is not None:
+            rvv_plan.configure_worker(
+                model_config,
+                parallel_config,
+                speculative=speculative_config is not None,
             )
-
-            if bundled_qwen36_available(model_config):
-                parallel_config.worker_cls = RVV_QWEN36_WORKER
-                model_config.enforce_eager = True
-                logger.info("Using the bundled Qwen3.6 RVV worker in eager mode.")
         diffusion_config = self.create_diffusion_config()
         watermark_config = self.create_watermark_config()
 
@@ -3148,48 +3144,6 @@ class EngineArgs:
                 "Enabling this manually may cause the engine to crash "
                 "or produce incorrect outputs.",
             )
-
-        if (
-            current_platform.is_cpu()
-            and current_platform.get_cpu_architecture() == CpuArchEnum.RISCV
-        ):
-            from vllm.utils.rvv_defaults import rvv_enabled
-            from vllm.utils.rvv_qwen36 import (
-                RVV_QWEN36_WORKER,
-                bundled_qwen36_available,
-            )
-
-            # Cache policy is resolved before the worker class is selected.
-            rvv_cache = (
-                self.worker_cls in ("auto", RVV_QWEN36_WORKER)
-                and self.enforce_eager is not False
-                and self.compilation_config.mode is None
-                and self.tensor_parallel_size == self.pipeline_parallel_size == 1
-                and self.data_parallel_size == self.prefill_context_parallel_size == 1
-                and self.speculative_config is None
-                and self.kv_transfer_config is None
-                and not self.enable_lora
-                and bundled_qwen36_available(model_config)
-            )
-            if (
-                rvv_enabled("RVV_HYBRID_CACHE_PROBE", rvv_cache)
-                and model_config.architecture == "Qwen3_5MoeForConditionalGeneration"
-                and self.enable_chunked_prefill
-                and self.enable_prefix_caching
-            ):
-                return
-            logger.info(
-                "Chunked prefill is not supported for"
-                "RISC-V CPUs; "
-                "disabling it for V1 backend."
-            )
-            self.enable_chunked_prefill = False
-            logger.info(
-                "Prefix caching is not supported for "
-                "RISC-V CPUs; "
-                "disabling it for V1 backend."
-            )
-            self.enable_prefix_caching = False
 
     def _set_default_reasoning_config_args(self):
         if not self.reasoning_parser:

@@ -889,9 +889,21 @@ Total num output tokens:  1500
 
 #### EVB2 Prefill and Decode Throughput
 
-The bundled RVV worker selects the same CPU optimizations for serving, offline
-benchmarks and Python inference on a compatible single-worker EVB2 Qwen3.6 BF16
-deployment. Leave the following variables unset for automatic selection.
+Serving, offline benchmarks and Python inference use the same RVV profiles.
+The EVB2 wheel currently registers Qwen3.6-35B-A3B for BF16 text generation.
+Use `--language-model-only` for multimodal checkpoints. Selection checks the
+model configuration, including the 40-layer schedule, 16 query heads, 2 KV
+heads, GDN dimensions and MoE layout. Renaming a checkpoint has no effect.
+
+Automatic selection requires one worker, eager execution, compatible RVV
+hardware and the bundled CPU and router libraries. LoRA, quantization,
+speculative decoding, KV transfer and explicit compilation disable automatic
+selection. With no unique match the default RISC-V CPU worker handles the
+request. An explicit `--worker-cls` is preserved. With the Qwen3.6
+worker, also pass `--enforce-eager`. An incompatible model or unsupported
+execution setting raises a configuration error before cache allocation.
+
+Leave the following variables unset for automatic selection.
 Set a flag to `0` to disable it or `1` to request it explicitly before startup.
 
 | Feature | Environment variables |
@@ -903,12 +915,16 @@ Set a flag to `0` to disable it or `1` to request it explicitly before startup.
 | Vocabulary projection and greedy selection | `RVV_LM_HEAD_CODEC`, `RVV_LM_HEAD_GREEDY` |
 | Chunked prefill and prefix caching | `RVV_HYBRID_CACHE_PROBE` |
 
-The engine resolves hybrid caching before worker initialization. Both cache
-features must be enabled. Disabling blocked state also disables automatic
-checkpoints. Disabling decoder fusion skips both automatic projection codecs.
-Custom CPU libraries and routers retain explicit opt-in behavior.
-PACC and dual checkpoints remain opt-in. Check the `RVV runtime` startup
-log for the allocated weight bytes and enabled paths before comparing runs.
+The engine selects the worker and hybrid cache policy before sizing caches.
+Both chunked prefill and prefix caching must be enabled together.
+`RVV_HYBRID_CACHE_PROBE=1` still requires a compatible bundled profile.
+Setting it to `0` keeps the RVV worker and disables both cache features.
+Custom CPU libraries and routers require explicit worker selection.
+
+Disabling blocked state also disables automatic checkpoints. Disabling
+decoder fusion skips both automatic projection codecs. Dual checkpoints
+remain opt-in. Check the `RVV runtime` startup log for the allocated weight
+bytes and enabled paths before comparing runs.
 Eligible requests use the greedy layout only when sampling permits it.
 
 For EVB2 performance reports, give **prefill input throughput** and **decode
@@ -938,7 +954,9 @@ Mini Demo root containing `include/pacc.h` and `lib/libpacc_runtime.a`. Set
 `VLLM_QWEN36_SKL` to a SiFive Kernel Library source checkout to compile its
 FP32 RVV SwiGLU for the CPU path.
 
-Run the same offline cases with and without `RVV_PACC=1`. The PACC worker
+The optimized worker automatically uses PACC when the library and all four
+device nodes are present. Compare `RVV_PACC=0` and `RVV_PACC=1` on identical
+offline cases to measure the effect of offloading. The PACC worker
 requires read/write access to `/dev/pacc0` through `/dev/pacc3`. It dispatches
 wide BF16 projections at 64 activation rows and shared-expert projections at
 128 rows. On full 256-row panels of the wide projections, X390 keeps the
@@ -946,8 +964,8 @@ activation tiles in SRAM and reuses each weight load across four 64-row tiles.
 Short tails can use all four devices by columns after the main panels in the
 same submission.
 Small decode batches and the LM head use CPU kernels. Eligible prefill steps
-can split GDN recurrence across P870 and PACC. Set `RVV_PACC_ATTN=1` to enable
-the hybrid paged attention path for eligible long prefill steps. With the
+can split GDN recurrence across P870 and PACC. Set `RVV_PACC_ATTN=0` to disable
+hybrid paged attention while keeping projection offload enabled. With the
 packed down-weight codec enabled, prefill steps of at
 least 512 rows dispatch expert groups with at least 128 routes to the PACCs while
 host threads process the smaller groups. The selected groups run BF16 W13 with
@@ -1001,8 +1019,8 @@ Set `RVV_MOE_CODEC_THP=1` with the expert weight codec enabled to request Linux
 transparent huge pages for the row-major expert weight payloads. The kernel can
 back the mappings with ordinary pages when huge pages are unavailable.
 
-Set `RVV_PACC_ATTN=1` alongside `RVV_PACC=1` to enable concurrent P870 and
-PACC attention for eligible single-request BF16 prefills. The CPU processes
+With PACC enabled, eligible single-request BF16 prefills use concurrent
+P870 and PACC attention by default. The CPU processes
 the earlier query rows while the four devices process the later rows from
 the same paged KV cache. Decode, mixed batches, and other attention layouts
 use the CPU attention kernel. The offline JSON reports the number of these
