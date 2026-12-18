@@ -3,6 +3,8 @@
 
 #include <type_traits>
 #include <cstddef>
+#include <cstdint>
+#include <atomic>
 #include <numeric>
 
 #if defined(__APPLE__)
@@ -545,14 +547,19 @@ class AttentionScheduler {
 
       // get total kv len
       int64_t total_kv_len = 0;
+      int64_t total_work_units = 0;
+      bool all_single_token_decode = true;
       size_t query_tile_num = 0;
       for (int32_t req_id = 0; req_id < input.num_reqs; ++req_id) {
+        const int32_t request_group = request_q_head_group(req_id);
+        const int32_t head_groups = input.num_heads_q / request_group;
         result.head_stride =
-            std::gcd(result.head_stride, request_q_head_group(req_id));
+            std::gcd(result.head_stride, request_group);
         const int32_t max_num_q_token_per_iter =
-            max_num_q_per_iter / request_q_head_group(req_id);
+            max_num_q_per_iter / request_group;
         const int32_t seq_len = input.seq_lens[req_id];
         const int32_t q_token_num = request_q_token_num(req_id);
+        all_single_token_decode &= (q_token_num == 1);
         const bool req_causal = request_causal(req_id);
         const int32_t q_start_pos = seq_len - q_token_num;
         const int32_t kv_start_pos = 0;
@@ -575,12 +582,69 @@ class AttentionScheduler {
           int32_t curr_kv_len =
               aligned_kv_tile_pos_right - aligned_kv_tile_pos_left;
           total_kv_len += curr_kv_len;
+          total_work_units +=
+              static_cast<int64_t>(curr_kv_len) * head_groups;
         }
       }
       const int64_t kv_len_per_thread =
           (((total_kv_len / thread_num) + kv_len_alignment - 1) /
            kv_len_alignment) *
           kv_len_alignment;
+
+      // Qwen3.6 BF16 decode expands each KV slice into one work item per KV
+      // head group. Size the minimum KV slice so the number of expanded work
+      // items fills the team once instead of leaving threads idle on short
+      // contexts or creating two waves on long contexts. This matters more on
+      // m1, where per-thread bandwidth at low active-thread counts is lower.
+      const bool adaptive_decode_split =
+          input.isa == ISA::RVV && input.head_dim == 256 &&
+          input.num_heads_q == 16 && input.num_heads_kv == 2 &&
+          input.elem_size == static_cast<int32_t>(sizeof(c10::BFloat16)) &&
+          input.sliding_window_size == -1 && causal && !is_dynamic_causal &&
+          all_single_token_decode && !short_decode_group &&
+          input.num_reqs <= 8 && total_work_units > 0 &&
+          total_work_units <=
+              static_cast<int64_t>(2) * thread_num * min_split_kv_len;
+      int32_t split_min_kv_len = min_split_kv_len;
+      if (adaptive_decode_split) {
+        // Pick the smallest aligned chunk whose expanded work-item count fits
+        // in one team once. For odd team sizes (e.g. 31) this also avoids a
+        // single extra work item spilling into a second wave.
+        auto workitem_count = [&](int64_t chunk) {
+          int64_t count = 0;
+          for (int32_t req_id = 0; req_id < input.num_reqs; ++req_id) {
+            const int64_t seq_len = input.seq_lens[req_id];
+            const int64_t aligned_len =
+                ((seq_len + kv_len_alignment - 1) / kv_len_alignment) *
+                kv_len_alignment;
+            const int32_t request_group = request_q_head_group(req_id);
+            const int32_t head_groups = input.num_heads_q / request_group;
+            const int64_t splits = (aligned_len + chunk - 1) / chunk;
+            count += splits * head_groups;
+          }
+          return count;
+        };
+        for (int64_t chunk = kv_len_alignment; chunk <= min_split_kv_len;
+             chunk += kv_len_alignment) {
+          if (workitem_count(chunk) <= thread_num) {
+            split_min_kv_len = static_cast<int32_t>(chunk);
+            break;
+          }
+        }
+        // A 31-thread team needs a slightly larger chunk than 256 tokens to
+        // avoid leaving one work item in a second wave for 4K single-request.
+        if (split_min_kv_len == min_split_kv_len &&
+            workitem_count(split_min_kv_len) > thread_num) {
+          for (int64_t chunk = min_split_kv_len + kv_len_alignment;
+               chunk <= static_cast<int64_t>(min_split_kv_len) * 2;
+               chunk += kv_len_alignment) {
+            if (workitem_count(chunk) <= thread_num) {
+              split_min_kv_len = static_cast<int32_t>(chunk);
+              break;
+            }
+          }
+        }
+      }
       auto& workitems = result.items;
       auto& reduce_workitems = result.reductions;
       workitems.reserve(query_tile_num + thread_num);
@@ -625,7 +689,7 @@ class AttentionScheduler {
           int32_t local_split_id = 0;
 
           while (curr_kv_len > 0) {
-            if (curr_kv_len <= (remaining_kv_len + min_split_kv_len) ||
+            if (curr_kv_len <= (remaining_kv_len + split_min_kv_len) ||
                 curr_thread_id == (thread_num - 1)) {
               curr_workitem.q_token_num += q_tile_token_num;
               curr_workitem.total_kv_len += curr_kv_len;
@@ -653,7 +717,7 @@ class AttentionScheduler {
               break;
             }
 
-            if (remaining_kv_len < min_split_kv_len &&
+            if (remaining_kv_len < split_min_kv_len &&
                 (curr_workitem.total_kv_len > 0 ||
                  workitem_num_per_thread[curr_thread_id] > 0)) {
               // remaining_kv_len is too short, and have allocated workitems,
@@ -716,7 +780,7 @@ class AttentionScheduler {
             }
 
             int32_t spilt_size = std::min<int64_t>(
-                std::max<int64_t>(remaining_kv_len, min_split_kv_len),
+                std::max<int64_t>(remaining_kv_len, split_min_kv_len),
                 curr_kv_len);
             curr_workitem =
                 PartitionItem(req_id, token_id, kv_token_pos_start,
@@ -1826,12 +1890,31 @@ class AttentionMainLoop {
   void operator()(const AttentionInput* input) {
     const int thread_num = cpu_utils::get_max_threads();
     TORCH_CHECK_EQ(input->metadata->thread_num, thread_num);
-    std::atomic<int32_t> guard_counter(0);
-    std::atomic<int32_t>* guard_counter_ptr = &guard_counter;
+    AttentionMetadata& metadata = *input->metadata;
+    void* scratchpad_ptr =
+        cpu_utils::ScratchPadManager::get_scratchpad_manager()
+            ->get_data<void>();
+    // Initialize split completion flags before the team starts. This removes
+    // a team-wide entry barrier from every attention call that splits KV.
+    if (metadata.workitem_group_num > 0 && metadata.reduction_split_num > 0) {
+      AttentionScratchPad init_pad(0, metadata, scratchpad_ptr);
+      for (int32_t item_idx = 0; item_idx < metadata.reduction_item_num;
+           ++item_idx) {
+        const ReductionWorkItemGroup& item =
+            metadata.reduction_items_ptr[item_idx];
+        init_pad.update(item.scratch_offset, item.split_num, head_dim,
+                        item.q_token_id_num * item.q_head_num,
+                        sizeof(partial_output_buffer_t));
+        volatile bool* flags = init_pad.get_reduce_flag_buffer();
+        for (int32_t split_idx = 0; split_idx < item.split_num; ++split_idx) {
+          flags[split_idx] = false;
+        }
+      }
+      std::atomic_thread_fence(std::memory_order_release);
+    }
 
 #pragma omp parallel for schedule(static, 1)
     for (int thread_id = 0; thread_id < thread_num; ++thread_id) {
-      AttentionMetadata& metadata = *input->metadata;
       if (metadata.workitem_group_num == 0) {
         continue;
       }
@@ -1870,25 +1953,7 @@ class AttentionMainLoop {
       const int64_t block_table_stride = input->blt_num_tokens_stride;
 
       // init buffers
-      void* scratchpad_ptr =
-          cpu_utils::ScratchPadManager::get_scratchpad_manager()
-              ->get_data<void>();
       AttentionScratchPad buffer_manager(thread_id, metadata, scratchpad_ptr);
-
-      if (metadata.reduction_split_num > 0) {
-        for (int32_t item_idx = thread_id;
-             item_idx < metadata.reduction_item_num; item_idx += thread_num) {
-          const ReductionWorkItemGroup& item = reduction_items[item_idx];
-          buffer_manager.update(item.scratch_offset, item.split_num, head_dim,
-                                item.q_token_id_num * item.q_head_num,
-                                sizeof(partial_output_buffer_t));
-          volatile bool* __restrict__ curr_flag_ptr =
-              buffer_manager.get_reduce_flag_buffer();
-          for (int32_t split_idx = 0; split_idx < item.split_num; ++split_idx) {
-            curr_flag_ptr[split_idx] = false;
-          }
-        }
-      }
 
       const int64_t available_cache_size = cpu_utils::get_available_l2_size();
       const int32_t default_tile_size =
@@ -1905,17 +1970,6 @@ class AttentionMainLoop {
       const int32_t reduction_items_counter_num = reduction_item_num;
       const int32_t total_counter_num =
           workitem_groups_counter_num + reduction_items_counter_num;
-
-      if (metadata.reduction_split_num > 0) {
-        ++(*guard_counter_ptr);
-        while (guard_counter_ptr->load() != thread_num) {
-#ifdef FAST_SPINNING
-          FAST_SPINNING
-#else
-          std::this_thread::yield();
-#endif
-        }
-      }
 
       // main loop
       for (;;) {
