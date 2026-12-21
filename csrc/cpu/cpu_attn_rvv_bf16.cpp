@@ -79,6 +79,32 @@ inline void qk_full_key_line(const __bf16* __restrict query,
   }
 }
 
+// Keep three independent FMA chains when five query rows remain. Each pass
+// computes two full rows and one disjoint half of the last row, so no dot
+// product needs a partial-sum reduction or an extra key load.
+template <int Half>
+inline void qk_two_and_half_rows(const __bf16* query, const __bf16* last_query,
+                                 const __bf16* key, float* logits,
+                                 float* last_logits, int64_t ldb, int64_t ldc) {
+  constexpr int depth = 256;
+  auto first = __riscv_vfmv_v_f_f32m8(0.f, kFullKeyLine);
+  auto second = first;
+  auto half = __riscv_vfmv_v_f_f32m4(0.f, kWideColumns);
+  #pragma GCC unroll 1
+  for (int k = 0; k < depth; ++k) {
+    const auto keys = __riscv_vle16_v_bf16m4(key + k * ldb, kFullKeyLine);
+    const auto subset = __riscv_vget_v_bf16m4_bf16m2(keys, Half);
+    first = __riscv_vfwmaccbf16_vf_f32m8(first, query[k], keys, kFullKeyLine);
+    second = __riscv_vfwmaccbf16_vf_f32m8(second, query[depth + k], keys,
+                                          kFullKeyLine);
+    half =
+        __riscv_vfwmaccbf16_vf_f32m4(half, last_query[k], subset, kWideColumns);
+  }
+  __riscv_vse32_v_f32m8(logits, first, kFullKeyLine);
+  __riscv_vse32_v_f32m8(logits + ldc, second, kFullKeyLine);
+  __riscv_vse32_v_f32m4(last_logits + Half * kWideColumns, half, kWideColumns);
+}
+
 template <int32_t Rows, typename Query>
 inline void qk_wide_tile(const Query* __restrict query,
                          const __bf16* __restrict key, float* __restrict logits,
@@ -495,6 +521,15 @@ extern "C" void cpu_attn_rvv_bf16_qk32_packed(const void* query,
   const auto* keys = static_cast<const __bf16*>(key);
   // Three m8 accumulators leave registers for the 32 BF16 key positions.
   qk_full_key_line<3>(packed, keys, logits, depth, depth, ldb, ldc);
+  if (__riscv_vlenb() == 16) {
+    const auto* last_query = packed + 7 * depth;
+    auto* last_logits = logits + 7 * ldc;
+    qk_two_and_half_rows<0>(packed + 3 * depth, last_query, keys,
+                            logits + 3 * ldc, last_logits, ldb, ldc);
+    qk_two_and_half_rows<1>(packed + 5 * depth, last_query, keys,
+                            logits + 5 * ldc, last_logits, ldb, ldc);
+    return;
+  }
   qk_full_key_line<3>(packed + 3 * depth, keys, logits + 3 * ldc, depth, depth,
                       ldb, ldc);
   qk_full_key_line<2>(packed + 6 * depth, keys, logits + 6 * ldc, depth, depth,
