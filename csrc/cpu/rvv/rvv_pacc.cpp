@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+#include <sys/mman.h>
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -63,6 +64,25 @@ constexpr int kBf16GemmCommand = 2;
 constexpr int kFp32GemmCommand = 3;
 constexpr int kReady = 1;
 constexpr int kDeviceSramBytes = 1024 * 1024;
+
+// EVB2 uses 2 MiB PMD mappings. Restrict the hint to complete, aligned
+// pages owned by this allocation. Failure to promote leaves it usable.
+constexpr size_t kExpertPageBytes = 2 * 1024 * 1024;
+static_assert(kExpertPageBytes % PACC_DATA_ALIGN == 0);
+
+void advise_expert_pages(void* data, size_t bytes) {
+  const size_t whole = bytes / kExpertPageBytes * kExpertPageBytes;
+  if (whole != 0) madvise(data, whole, MADV_HUGEPAGE);
+}
+
+void* allocate_expert_scratch(size_t bytes) {
+  void* data = nullptr;
+  if (posix_memalign(&data, kExpertPageBytes, bytes) != 0) {
+    return std::aligned_alloc(PACC_DATA_ALIGN, bytes);
+  }
+  advise_expert_pages(data, bytes);
+  return data;
+}
 
 struct ExpertWorkspace {
   uint16_t* expert_weight = nullptr;
@@ -127,10 +147,11 @@ class W2WeightCache {
     auto* layers = new (std::nothrow) Layer[layer_count];
     if (layers == nullptr) return -ENOMEM;
     void* storage = nullptr;
-    if (posix_memalign(&storage, kW2WeightBytes, bytes) != 0) {
+    if (posix_memalign(&storage, kExpertPageBytes, bytes) != 0) {
       delete[] layers;
       return -ENOMEM;
     }
+    advise_expert_pages(storage, bytes);
     layers_ = layers;
     storage_ = static_cast<W2CachedPanelGroup*>(storage);
     layer_count_ = layer_count;
@@ -2096,18 +2117,22 @@ void launch_w2(const Devices& devices, const float* packed_x,
 
 bool reserve_expert_workspace(ExpertWorkspace& workspace, size_t rows) {
   if (workspace.expert_weight == nullptr) {
-    workspace.expert_weight = static_cast<uint16_t*>(std::aligned_alloc(
-        PACC_DATA_ALIGN, kExpertIntermediate * kExpertHidden * sizeof(uint16_t)));
+    workspace.expert_weight =
+        static_cast<uint16_t*>(allocate_expert_scratch(kW2WeightBytes));
     if (workspace.expert_weight == nullptr) return false;
   }
   if (rows <= workspace.workspace_rows) return true;
-  const size_t padded = ((rows + kTile - 1) / kTile) * kTile;
+  // Round capacity only. Logical rows and the number of device tiles do
+  // not change. Each slot can then reuse whole pages for 128-512 rows.
+  constexpr size_t kRowsPerPage =
+      kExpertPageBytes / (kExpertHidden * sizeof(uint16_t));
+  static_assert(kRowsPerPage % kTile == 0);
+  const size_t padded =
+      ((rows + kRowsPerPage - 1) / kRowsPerPage) * kRowsPerPage;
   const size_t bytes = padded * kExpertHidden * sizeof(uint16_t);
   const size_t output_bytes = padded * kExpertHidden * sizeof(float);
-  auto* packed =
-      static_cast<uint16_t*>(std::aligned_alloc(PACC_DATA_ALIGN, bytes));
-  auto* output =
-      static_cast<float*>(std::aligned_alloc(PACC_DATA_ALIGN, output_bytes));
+  auto* packed = static_cast<uint16_t*>(allocate_expert_scratch(bytes));
+  auto* output = static_cast<float*>(allocate_expert_scratch(output_bytes));
   if (packed == nullptr || output == nullptr) {
     std::free(packed);
     std::free(output);
@@ -2659,14 +2684,24 @@ void pack_expert_w2(const rvv_codec_matrix* down, int expert, const float* gate,
           __riscv_vle16_v_bf16m2(decoded + k * kCpuTile, vl), vl);
     }
   };
+  // One 64-row task would leave only two workers doing scalar expf at
+  // 128 rows. Each sub-tile owns a cache line in every transposed row.
+  constexpr int kActRows = 16;
+  static_assert(kTile % kActRows == 0);
   const auto pack_rows = [=](int first) {
-    alignas(64) float activated[kTile * kExpertIntermediate];
-    const int count = std::min(rows - first, kTile);
+    alignas(64) float activated[kActRows * kExpertIntermediate];
+    const int count = std::min(rows - first, kActRows);
     for (int i = 0; i < count; ++i) {
       swiglu(activated + i * kExpertIntermediate, gate + (first + i) * kExpertGate);
     }
-    auto* packed = input + first * kExpertIntermediate;
-    if (count < kTile) std::fill_n(packed, kTile * kExpertIntermediate, 0.0f);
+    const int within = first % kTile;
+    auto* packed = input + (first - within) * kExpertIntermediate + within;
+    // Only the final task owns the padding. Clearing the whole tile here
+    // would race with other tasks transposing into the same tile.
+    if (first + count == rows && within + count < kTile) {
+      for (int j = 0; j < kExpertIntermediate; ++j)
+        std::fill_n(packed + j * kTile + count, kTile - within - count, 0.0f);
+    }
     __pacc_transpose_e32_zve32x(count, kExpertIntermediate,
         reinterpret_cast<const uint32_t*>(activated), kExpertIntermediate,
         reinterpret_cast<uint32_t*>(packed), kTile);
@@ -2678,12 +2713,12 @@ void pack_expert_w2(const rvv_codec_matrix* down, int expert, const float* gate,
     constexpr int kPanelsPerTask = 4;
     static_assert(kColumns % (kCpuTilesPerPaccTile * kPanelsPerTask) == 0);
     constexpr int kWeightTasks = kColumns / kCpuTilesPerPaccTile / kPanelsPerTask;
-    const int activation_tasks = (rows + kTile - 1) / kTile;
+    const int activation_tasks = (rows + kActRows - 1) / kActRows;
     const int tasks = activation_tasks + (weight == nullptr ? 0 : kWeightTasks);
 #pragma omp taskloop grainsize(1)
     for (int task = 0; task < tasks; ++task) {
       if (task < activation_tasks) {
-        pack_rows(task * kTile);
+        pack_rows(task * kActRows);
       } else {
         const int first = (task - activation_tasks) * kPanelsPerTask;
         for (int panel = first; panel < first + kPanelsPerTask; ++panel) pack_panel(panel);
@@ -2697,7 +2732,7 @@ void pack_expert_w2(const rvv_codec_matrix* down, int expert, const float* gate,
         for (int col = 0; col < kColumns; ++col) pack_column(col);
       }
 #pragma omp taskloop grainsize(1) nogroup
-      for (int row = 0; row < rows; row += kTile) pack_rows(row);
+      for (int row = 0; row < rows; row += kActRows) pack_rows(row);
     }
   } else {
 #pragma omp parallel
@@ -2710,7 +2745,7 @@ void pack_expert_w2(const rvv_codec_matrix* down, int expert, const float* gate,
         for (int col = 0; col < kColumns; ++col) pack_column(col);
       }
 #pragma omp for schedule(static)
-      for (int row = 0; row < rows; row += kTile) pack_rows(row);
+      for (int row = 0; row < rows; row += kActRows) pack_rows(row);
     }
   }
 }
