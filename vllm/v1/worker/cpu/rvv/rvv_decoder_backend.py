@@ -270,6 +270,12 @@ def decoder_layer_dispatch(
         Qwen3NextAttention, tuple[_EncodedWeight, _EncodedWeight]
     ] = {}
 
+    @cache
+    def gdn_owner(layer):
+        # Projection descriptors and both batch plans share this binding.
+        # A replacement must use its own forward, even if it inherits KV.
+        return layer.linear_attn
+
     def prepare_gdn_projection_weights(model, encode):
         count = size = 0
         for layer in model.modules():
@@ -278,8 +284,11 @@ def decoder_layer_dispatch(
                 or layer.layer_type != "linear_attention"
             ):
                 continue
+            linear = gdn_owner(layer)
+            if layer.linear_attn is not linear:
+                continue
             for packed in (False, True):
-                plan = gdn_plan(layer.linear_attn, packed)
+                plan = gdn_plan(linear, packed)
                 if plan is None:
                     continue
                 qkvz, *_, out = plan[0]
@@ -611,14 +620,18 @@ def decoder_layer_dispatch(
         calls[key] = calls.get(key, 0) + 1
         return output
 
-    @cache
     def block_plan(layer, packed=False):
         if (
             layer.layer_type != "linear_attention"
             or layer.use_attn_reduce_scatter_for_moe
             or layer.layer_scale
+            or layer.linear_attn is not gdn_owner(layer)
         ):
             return None
+        return cached_block_plan(layer, packed)
+
+    @cache
+    def cached_block_plan(layer, packed):
         norms = (layer.input_layernorm, layer.post_attention_layernorm)
         if any(
             type(n) is not GemmaRMSNorm
@@ -629,7 +642,7 @@ def decoder_layer_dispatch(
             for n in norms
         ):
             return None
-        gdn = gdn_plan(layer.linear_attn, packed)
+        gdn = gdn_plan(gdn_owner(layer), packed)
         moe = moe_plan(layer.mlp)
         if gdn is None or moe is None:
             return None
@@ -818,17 +831,15 @@ def decoder_layer_dispatch(
             if not _delegates_decode(layer, forward_block):
                 return None
             modules = layer.modules()
-        if (
-            router.capture_fn is not None
-            or router._routing_replay_out is not None
-            or any(
-                m._forward_hooks
-                or m._forward_pre_hooks
-                or (m is not layer and "forward" in m.__dict__)
-                for m in modules
-            )
-        ):
+        if router.capture_fn is not None or router._routing_replay_out is not None:
             return None
+        for module in modules:
+            if (
+                module._forward_hooks
+                or module._forward_pre_hooks
+                or (module is not layer and "forward" in module.__dict__)
+            ):
+                return None
         # Reject unsupported decode semantics before doing norm and projection.
         context = rvv_attn.resolve(attention, step, batch, mode="packed")
         if context is None:
@@ -855,18 +866,21 @@ def decoder_layer_dispatch(
         ):
             return None
         rows, skip, value = scratch
+        plan_ref = ctypes.byref(plan)
+        strides = positions.stride()
+        skip_ptr = skip.data_ptr()
         if not begin(
-            ctypes.byref(plan),
+            plan_ref,
             hidden.data_ptr(),
             residual.data_ptr(),
             positions.data_ptr(),
             table.data_ptr(),
             rows.data_ptr(),
-            skip.data_ptr(),
+            skip_ptr,
             batch,
             table.size(0),
-            positions.stride(0) if positions.ndim == 2 else 0,
-            positions.stride(-1),
+            strides[0] if len(strides) == 2 else 0,
+            strides[-1],
         ):
             return None
         # A rejected packed call has not touched KV. The eager path can
@@ -876,10 +890,10 @@ def decoder_layer_dispatch(
         pair = _decode_outputs(hidden, pairs)
         out, res_out = pair
         status = end(
-            ctypes.byref(plan),
+            plan_ref,
             value.data_ptr(),
             rows.data_ptr(),
-            skip.data_ptr(),
+            skip_ptr,
             out.data_ptr(),
             res_out.data_ptr(),
             tables,
@@ -916,8 +930,11 @@ def decoder_layer_dispatch(
             entries, codecs = [], []
             for layer in layers:
                 plan = block_plan(layer, packed)
-                state = decode_state(layer.linear_attn, batch)
-                if plan is None or state is None:
+                if plan is None:
+                    return None
+                linear = gdn_owner(layer)
+                state = decode_state(linear, batch)
+                if state is None:
                     return None
                 router, norm, weights, moe, types, eps = plan
                 if codec_chain_op is not None:
@@ -937,7 +954,7 @@ def decoder_layer_dispatch(
                         *eps,
                     )
                 )
-                owners.append((layer, *layer.linear_attn.kv_cache[:2], router))
+                owners.append((layer, linear, *linear.kv_cache[:2], router))
             encoded = (ctypes.c_void_p * len(codecs))(*codecs) if any(codecs) else None
             projections = [projection_weights.get((layer, packed)) for layer in layers]
             projection_table = None
@@ -993,9 +1010,9 @@ def decoder_layer_dispatch(
             )
         plan = model_chains.get((model, packed))
         if plan is not None:
-            for layer, conv, ssm, _ in plan[1]:
-                kv = layer.linear_attn.kv_cache
-                if len(kv) < 2 or kv[0] is not conv or kv[1] is not ssm:
+            for layer, linear, conv, ssm, _ in plan[1]:
+                kv = linear.kv_cache if layer.linear_attn is linear else None
+                if kv is None or len(kv) < 2 or kv[0] is not conv or kv[1] is not ssm:
                     model_chains.pop((model, False), None)
                     model_chains.pop((model, True), None)
                     plan = None
@@ -1011,7 +1028,7 @@ def decoder_layer_dispatch(
         layer_slots = (ctypes.c_void_p * len(owners))()
         # Each metadata object owns one slot tensor. Distinct cache groups
         # can assign different slots to the same request.
-        for index, (layer, _, _, router) in enumerate(owners):
+        for index, (layer, linear, _, _, router) in enumerate(owners):
             if (
                 router.capture_fn is not None
                 or router._routing_replay_out is not None
@@ -1021,11 +1038,11 @@ def decoder_layer_dispatch(
                 return original_model(
                     model, input_ids, positions, intermediate_tensors, inputs_embeds
                 )
-            meta = metadata.get(layer.linear_attn.prefix)
+            meta = metadata.get(linear.prefix)
             metadata_id = id(meta)
             slot = slots_by_metadata.get(metadata_id)
             if slot is None:
-                state = decode_state(layer.linear_attn, batch)
+                state = decode_state(linear, batch)
                 if state is None:
                     return original_model(
                         model, input_ids, positions, intermediate_tensors, inputs_embeds
