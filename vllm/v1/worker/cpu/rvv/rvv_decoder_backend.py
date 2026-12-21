@@ -54,8 +54,35 @@ def _delegates_decode(layer, decoder):
     )
 
 
+_Pair = tuple[torch.Tensor, torch.Tensor]
+
+
+def _decode_outputs(hidden: torch.Tensor, pairs: list[_Pair | None]) -> _Pair:
+    """Only rotate private pairs within an uninterrupted native decode."""
+    pair = pairs[0] if pairs else None
+    if pair is None:
+        pair = torch.empty_like(hidden), torch.empty_like(hidden)
+    if pairs:
+        pairs[0], pairs[1] = pairs[1], pair
+    return pair
+
+
 class _ProjectionCodec(ctypes.Structure):
     _fields_ = [("qkvz", _CodecMatrix), ("out", _CodecMatrix)]
+
+
+def _codec_prefixes(size, encoded, projections) -> tuple[tuple[int, int], ...]:
+    """Count the codecs used by any completed prefix, including fallback."""
+    counts = [(0, 0)]
+    projected = experts = 0
+    for i in range(size):
+        if projections is not None:
+            p = projections[i]
+            projected += bool(p.qkvz.headers or p.out.headers)
+        if encoded is not None:
+            experts += encoded[i] is not None
+        counts.append((projected, experts))
+    return tuple(counts)
 
 
 class _FullDecodePlan(ctypes.Structure):
@@ -767,7 +794,7 @@ def decoder_layer_dispatch(
         modules = (layer, *norms, attn, layer.mlp)
         return plan, weights, runner.router, modules, attn.rotary_emb, attn.attn
 
-    def full_block(layer, hidden, residual, positions, batch, scratch, step):
+    def full_block(layer, hidden, residual, positions, batch, scratch, step, pairs):
         selected = full_plan(layer, batch > 1)
         if (
             selected is None
@@ -813,6 +840,9 @@ def decoder_layer_dispatch(
                 or metadata.rvv_final_moe_reqs is not None
             ):
                 return None
+        # An instance override could retain the current hidden states.
+        if "_match_cos_sin_cache_dtype" in vars(rotary):
+            pairs.clear()
         table = rotary._match_cos_sin_cache_dtype(hidden)
         if (
             table.dtype != torch.bfloat16
@@ -840,8 +870,8 @@ def decoder_layer_dispatch(
         # run the original block from the unchanged hidden state.
         if not rvv_attn.decode(attention, rows, context, value):
             return None
-        out = torch.empty_like(hidden)
-        res_out = torch.empty_like(hidden)
+        pair = _decode_outputs(hidden, pairs)
+        out, res_out = pair
         status = end(
             ctypes.byref(plan),
             value.data_ptr(),
@@ -856,7 +886,10 @@ def decoder_layer_dispatch(
         if status < 0:
             raise RuntimeError("Invalid full attention decode batch")
         calls["rvv_full_decode_blocks"] = calls.get("rvv_full_decode_blocks", 0) + 1
-        return (out if status else layer.mlp(out)), res_out
+        if status:
+            return pair
+        pairs.clear()
+        return layer.mlp(out), res_out
 
     def prepare_chains(model, batch):
         packed = batch > 1
@@ -866,6 +899,7 @@ def decoder_layer_dispatch(
                 ctypes.Array[_DecoderPlan] | None,
                 ctypes.Array[ctypes.c_void_p] | None,
                 ctypes.Array[_ProjectionCodec] | None,
+                tuple[tuple[int, int], ...],
             ]
         ] = []
         owners = []
@@ -874,7 +908,7 @@ def decoder_layer_dispatch(
         ):
             layers = tuple(group)
             if not gdn:
-                groups.append((layers, None, None, None))
+                groups.append((layers, None, None, None, ()))
                 continue
             entries, codecs = [], []
             for layer in layers:
@@ -917,6 +951,7 @@ def decoder_layer_dispatch(
                     (_DecoderPlan * len(entries))(*entries),
                     encoded,
                     projection_table,
+                    _codec_prefixes(len(layers), encoded, projection_table),
                 )
             )
         if not owners:
@@ -954,15 +989,14 @@ def decoder_layer_dispatch(
                 model, input_ids, positions, intermediate_tensors, inputs_embeds
             )
         plan = model_chains.get((model, packed))
-        if plan is not None and any(
-            len(layer.linear_attn.kv_cache) < 2
-            or layer.linear_attn.kv_cache[0] is not conv
-            or layer.linear_attn.kv_cache[1] is not ssm
-            for layer, conv, ssm, _ in plan[1]
-        ):
-            model_chains.pop((model, False), None)
-            model_chains.pop((model, True), None)
-            plan = None
+        if plan is not None:
+            for layer, conv, ssm, _ in plan[1]:
+                kv = layer.linear_attn.kv_cache
+                if len(kv) < 2 or kv[0] is not conv or kv[1] is not ssm:
+                    model_chains.pop((model, False), None)
+                    model_chains.pop((model, True), None)
+                    plan = None
+                    break
         if plan is None:
             plan = prepare_chains(model, batch)
         if plan is None:
@@ -970,6 +1004,7 @@ def decoder_layer_dispatch(
                 model, input_ids, positions, intermediate_tensors, inputs_embeds
             )
         groups, owners = plan
+        slots_by_metadata: dict[int, tuple[torch.Tensor, int]]
         slots_by_metadata, layer_slots = {}, {}
         # Each metadata object owns one slot tensor. Distinct cache groups
         # can assign different slots to the same request.
@@ -985,14 +1020,16 @@ def decoder_layer_dispatch(
                 )
             meta = metadata.get(layer.linear_attn.prefix)
             metadata_id = id(meta)
-            if metadata_id not in slots_by_metadata:
+            slot = slots_by_metadata.get(metadata_id)
+            if slot is None:
                 state = decode_state(layer.linear_attn, batch)
                 if state is None:
                     return original_model(
                         model, input_ids, positions, intermediate_tensors, inputs_embeds
                     )
-                slots_by_metadata[metadata_id] = state[0]
-            layer_slots[layer] = slots_by_metadata[metadata_id].data_ptr()
+                # Keep the tensor alive alongside its pointer for this step.
+                slot = slots_by_metadata[metadata_id] = (state[0], state[0].data_ptr())
+            layer_slots[layer] = slot[1]
 
         hidden = (
             model.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
@@ -1016,7 +1053,13 @@ def decoder_layer_dispatch(
             and positions.shape in ((batch,), (3, batch))
         )
         step = rvv_attn.current(forward) if use_full else None
+        # Never reuse caller inputs, an earlier forward's storage or tensors
+        # exposed to an eager layer, hook or MoE fallback. Clearing this list
+        # disables reuse for the rest of this invocation.
+        pairs: list[_Pair | None] = []
         if step is not None:
+            if torch.is_inference_mode_enabled() and type(hidden) is torch.Tensor:
+                pairs = [None, None]
             # Lifetime is one model invocation, including concurrent workers.
             scratch = (
                 hidden.new_empty((batch, 9216)),
@@ -1025,10 +1068,10 @@ def decoder_layer_dispatch(
             )
         chain_args = (batch,) if packed else ()
         key = "rvv_gdn_moe_batch_chain_blocks" if packed else "rvv_gdn_moe_chain_blocks"
-        for layers, entries, encoded, projections in groups:
+        for layers, entries, encoded, projections, counts in groups:
             done = 0
             if entries is not None:
-                out, res_out = torch.empty_like(hidden), torch.empty_like(hidden)
+                out, res_out = _decode_outputs(hidden, pairs)
                 slots = (ctypes.c_void_p * len(layers))(
                     *(layer_slots[layer] for layer in layers)
                 )
@@ -1055,6 +1098,7 @@ def decoder_layer_dispatch(
                     *extra,
                 )
                 if done < 0:
+                    pairs.clear()
                     hidden, residual = layers[-done - 1].mlp(out), res_out
                     done = -done
                 elif done:
@@ -1062,23 +1106,21 @@ def decoder_layer_dispatch(
                 calls[key] = calls.get(key, 0) + done
                 if projections is not None:
                     key_projection = "rvv_gdn_projection_codec_chain_blocks"
-                    calls[key_projection] = calls.get(key_projection, 0) + sum(
-                        bool(p.qkvz.headers or p.out.headers)
-                        for p in projections[:done]
+                    calls[key_projection] = (
+                        calls.get(key_projection, 0) + counts[done][0]
                     )
                 if encoded is not None:
                     key_codec = "rvv_moe_codec_chain_blocks"
-                    calls[key_codec] = calls.get(key_codec, 0) + sum(
-                        pointer is not None for pointer in encoded[:done]
-                    )
+                    calls[key_codec] = calls.get(key_codec, 0) + counts[done][1]
             for layer in layers[done:]:
                 if step is not None and entries is None:
                     result = full_block(
-                        layer, hidden, residual, positions, batch, scratch, step
+                        layer, hidden, residual, positions, batch, scratch, step, pairs
                     )
                     if result is not None:
                         hidden, residual = result
                         continue
+                pairs.clear()
                 hidden, residual = layer(
                     positions=positions, hidden_states=hidden, residual=residual
                 )
