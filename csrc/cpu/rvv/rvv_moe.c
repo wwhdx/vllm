@@ -266,6 +266,16 @@ static void run_moe(const __bf16* x, const __bf16* w13, const __bf16* w2,
 
 enum { moe_hidden = 2048, moe_intermediate = 512, moe_experts = 256, moe_topk = 8 };
 
+// These EVB2 decode batches already use parallel routing. Staging the W13
+// rows and merging the shared expert in the same team pay off together.
+static inline bool wide_moe_decode(long batch) {
+#if defined(RVV_TARGET_EVB2)
+  return batch >= 16 && batch <= 32;
+#else
+  return false;
+#endif
+}
+
 #if defined(__riscv_zvbb)
 static inline vbfloat16m4_t expand_codec_half(const uint8_t* source, uint8_t base) {
   const vuint8m1_t codes = __riscv_vle8_v_u8m1(source + 32, 16);
@@ -362,10 +372,9 @@ static void fused_w13_ready(void* context, long group) {
 static inline void codec_gate_channels(
     const __bf16* x, const rvv_expert_codec* codec, float* act,
     const int64_t* row_order, long begin, long end, long hidden,
-    long intermediate, long topk, long expert_start, long col,
-    long width, bool stage_gate_rows, __bf16* gate_row, __bf16* up_row) {
-  const long tile = 16, count = end - begin;
-  const bool reuse = stage_gate_rows && count >= 3;
+    long intermediate, long topk, long expert_start, long col, long width,
+    bool reuse, __bf16* gate_row, __bf16* up_row) {
+  const long tile = 16;
   for (long channel = col; channel < col + width; ++channel) {
     const long index = expert_start + channel;
     const PackedRow g = rvv_codec_row(&codec->gate_up, index, hidden);
@@ -409,10 +418,10 @@ static __attribute__((noinline)) void codec_down_channels(
     float* expert_output, const int64_t* row_order, long begin, long end,
     long hidden, long intermediate, long expert_start, long col,
     bool compressed_down, bool expand_down_rows, __bf16* down_row) {
-  const long tile = 16, count = end - begin;
-  // Expand the row once before the paired FP32 dot. Compressed paired
-  // dots can intermittently write a wrong value on EVB2, at any batch size.
-  const bool stage_down = compressed_down && expand_down_rows && count >= 2;
+  const long tile = 16;
+  // Always stage paired rows on EVB2 to avoid intermittent compressed
+  // FP32 dot errors. Staging single rows also reduces decode latency.
+  const bool stage_down = compressed_down && expand_down_rows;
   const bool use_codec_dot = compressed_down && !stage_down;
   for (long channel = col; channel < col + tile; ++channel) {
     const long index = expert_start + channel;
@@ -471,8 +480,9 @@ static void run_small_moe_codec(
       const long first =
           up_slot * up_base + (up_slot < up_extra ? up_slot : up_extra);
       codec_gate_channels(x, codec, act, order, begin, end, moe_hidden,
-                          moe_intermediate, moe_topk, expert * 2 * moe_intermediate,
-                          first, count, true, gate, up);
+                          moe_intermediate, moe_topk,
+                          expert * 2 * moe_intermediate, first, count,
+                          end - begin >= 3, gate, up);
       up_slot -= up_extra;
       if (up_slot < 0) up_slot += team;
     }
@@ -529,7 +539,9 @@ static void run_moe_codec(
 #else
   const bool expand_down_rows = false;
 #endif
-  const bool stage_gate_rows = expand_down_rows && m >= 3 && m <= 4;
+  const bool wide_decode = wide_moe_decode(m);
+  const bool stage_gate_rows =
+      expand_down_rows && (wide_decode || (m >= 3 && m <= 4));
   enum { packed_group_min = 3 };
   const long lanes = 2 * tile;
   const long act_steps = intermediate / lanes;
@@ -588,6 +600,11 @@ static void run_moe_codec(
 #if defined(RVV_TARGET_EVB2)
   // Claim more tiles per task in wide packed decode to reduce OpenMP
   // dispatch overhead. Smaller gate/up tasks balance heavily used experts.
+  // At 32 distinct experts, 128 W2 tiles per expert leave enough work
+  // for four-tile claims. Keep smaller or highly shared batches fine-grained.
+  if (m >= 8 && m <= 32 && groups >= 32 && expand_down_rows && packed_down) {
+    down_chunk = 4;
+  }
   if (m >= 64 && hidden == moe_hidden && intermediate == moe_intermediate &&
       topk == moe_topk && packed_gate && packed_down) {
     gate_chunk = 4;
@@ -692,7 +709,8 @@ static void run_moe_codec(
         if (count <= codec_group_limit) {
           codec_gate_channels(x, codec, act, row_order, begin, end, hidden,
                               intermediate, topk, expert_start, col, tile,
-                              stage_gate_rows, gate_row, up_row);
+                              stage_gate_rows && (wide_decode || count >= 3),
+                              gate_row, up_row);
           continue;
         }
         // Reuse the original BF16 weight row from cache across token pairs.
@@ -740,9 +758,10 @@ static void run_moe_codec(
       }
       const int compressed_down =
           codec->down.headers != NULL && count <= codec_group_limit;
-      codec_down_channels(act, w2, codec, expert_output, row_order, begin, end,
-                          hidden, intermediate, expert_start, col, compressed_down,
-                          expand_down_rows, down_row);
+      codec_down_channels(
+          act, w2, codec, expert_output, row_order, begin, end, hidden,
+          intermediate, expert_start, col, compressed_down,
+          expand_down_rows && (m <= 32 || count >= 2), down_row);
     }
 
     merge_expert_output(expert_output, weights, output, m, hidden, topk, shared);
@@ -1059,17 +1078,19 @@ static int moe_batch_layer(
   }
   float* expert_out = workspace != NULL ? workspace->expert_output
                                         : act + assignments * intermediate;
-  if (small_batch) {
+  const bool merge_shared =
+      small_batch || (codec != NULL && wide_moe_decode(batch));
+  if (merge_shared) {
     for (long row = 0; row < batch; ++row) {
       gate[row] = sigmoid[bf16_bits(gate[row])];
     }
   }
   const MoeSharedOutput shared = {shared_out, gate};
-  moe_paired(x, w13, w2, ids, weights, output, act, expert_out, order,
-             offsets, batch, hidden, intermediate, topk, codec, matrices,
-             packed_gate, packed_down, workspace, small_batch ? &shared : NULL);
+  moe_paired(x, w13, w2, ids, weights, output, act, expert_out, order, offsets,
+             batch, hidden, intermediate, topk, codec, matrices, packed_gate,
+             packed_down, workspace, merge_shared ? &shared : NULL);
   if (workspace == NULL && act != stack_scratch) free(act);
-  if (!small_batch) {
+  if (!merge_shared) {
 #pragma omp parallel for schedule(static)
     for (long i = 0; i < batch * hidden; ++i) {
       const float scale = (float)sigmoid[bf16_bits(gate[i / hidden])];
@@ -1209,12 +1230,13 @@ static int moe_layer(
   float weights[topk], act[topk * intermediate], expert_out[topk * hidden];
 #pragma omp parallel
   {
-#if defined(RVV_TARGET_EVB2)
     const int threads = omp_get_num_threads();
-    const bool overlap_router = threads > 1 && hidden == 2048 &&
-                                intermediate == 512 && experts == 256 && topk == 8;
+#if defined(RVV_TARGET_EVB2)
+    const bool decode_shape = hidden == moe_hidden &&
+                              intermediate == moe_intermediate &&
+                              experts == moe_experts && topk == moe_topk;
+    const bool overlap_router = threads > 1 && decode_shape;
 #else
-    const int threads = 1;
     const bool overlap_router = false;
 #endif
 #pragma omp for schedule(static) nowait
@@ -1272,6 +1294,16 @@ static int moe_layer(
         if (codec != NULL) {
           const PackedRow gate = rvv_codec_row(&codec->gate_up, g, hidden);
           const PackedRow up = rvv_codec_row(&codec->gate_up, u, hidden);
+  #if defined(RVV_TARGET_EVB2)
+          if (decode_shape) {
+            _Alignas(64) __bf16 row[moe_hidden];
+            unpack_codec_row(gate, hidden, row);
+            const float gate_value = dot_bf16(x, row, hidden, vl);
+            unpack_codec_row(up, hidden, row);
+            act[i] = swiglu(gate_value, dot_bf16(x, row, hidden, vl));
+            continue;
+          }
+  #endif
           act[i] = swiglu(dot_bf16_12(x, gate, hidden), dot_bf16_12(x, up, hidden));
           continue;
         }
@@ -1291,6 +1323,14 @@ static int moe_layer(
 #if defined(__riscv_zvbb)
         if (codec != NULL && codec->down.headers != NULL) {
           const PackedRow packed = rvv_codec_row(&codec->down, w, intermediate);
+  #if defined(RVV_TARGET_EVB2)
+          if (decode_shape) {
+            _Alignas(64) __bf16 row[moe_intermediate];
+            unpack_codec_row(packed, intermediate, row);
+            expert_out[i] = dot_mixed(value, row, intermediate, vl);
+            continue;
+          }
+  #endif
           expert_out[i] = dot_mixed_12(value, packed, intermediate);
           continue;
         }
