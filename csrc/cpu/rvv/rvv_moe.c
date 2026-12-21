@@ -877,14 +877,15 @@ static int project_shared_batch_parallel(
 
 #pragma omp parallel reduction(&& : ok)
   {
-    // One worker computes the serial gate chain beside 80 projection
-    // tiles. After activation, reserve one worker per router call without
-    // increasing the maximum number of shared W2 tiles per worker.
+    // Overlap each router call with the shared W2 projection. On 32 EVB2
+    // cores, hiding the router pays for a fifth tile on some workers.
+    // For other team sizes, keep the original maximum W2 tile count.
     const long team = omp_get_num_threads(), worker = omp_get_thread_num();
     const long tiles = moe_hidden / tile;
     const long down_workers = team - batch;
-    const bool overlap = batch <= gate_rows && team >= 30 &&
-                         ((tiles + team - 1) / team) * down_workers >= tiles;
+    const bool overlap =
+        batch <= gate_rows && team >= 30 &&
+        (team == 32 || ((tiles + team - 1) / team) * down_workers >= tiles);
     if (overlap) {
       if (worker == 0) {
         shared_gate_rows_bf16(x, shared_gate, gate, batch);
