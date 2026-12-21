@@ -169,23 +169,48 @@ static int pack_hidden(const __bf16* input, HeadDigits digits,
 
 // SiFive sf.vqdot.vx accumulates four signed byte products into each i32 lane.
 // Encode it directly so the library can still use the regular RVV toolchain.
-#define HEAD_DOT_PAIR(high, low, x, reg, offset)                \
-  "lw t0, (" #offset ")(%[a" #x "])\n"                         \
-  "lw t1, (" #offset "+4)(%[a" #x "])\n"                       \
-  ".insn r 0x57, 6, 0x59, " #high ", t0, " #reg "\n"           \
+// Each 64-byte-aligned HeadDigits array stores an adjacent pair of 32-bit
+// digits per group. With SEW=32 the dot product reads the low 32 bits of rs1.
+// clang-format off
+#if __riscv_xlen == 64 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define HEAD_LOAD_DIGITS(x, offset)                               \
+  "ld t0, (" #offset ")(%[a" #x "])\n"                            \
+  "srli t1, t0, 32\n"
+#else
+#define HEAD_LOAD_DIGITS(x, offset)                               \
+  "lw t0, (" #offset ")(%[a" #x "])\n"                            \
+  "lw t1, (" #offset "+4)(%[a" #x "])\n"
+#endif
+
+#define HEAD_DOT_PAIR(high, low, x, reg, offset)                  \
+  HEAD_LOAD_DIGITS(x, offset)                                     \
+  ".insn r 0x57, 6, 0x59, " #high ", t0, " #reg "\n"              \
   ".insn r 0x57, 6, 0x59, " #low ", t1, " #reg "\n"
-#define HEAD_DOT_ROWS(reg, offset)                              \
-  HEAD_DOT_PAIR(v0, v4, 0, reg, offset)                         \
-  ".if %c[rows] >= 2\n" HEAD_DOT_PAIR(v8, v12, 1, reg, offset) \
-  ".endif\n"                                                   \
-  ".if %c[rows] == 3\n" HEAD_DOT_PAIR(v16, v20, 2, reg, offset) \
+#define HEAD_DOT_ROWS(reg, offset)                                \
+  HEAD_DOT_PAIR(v0, v4, 0, reg, offset)                           \
+  ".if %c[rows] >= 2\n" HEAD_DOT_PAIR(v8, v12, 1, reg, offset)    \
+  ".endif\n"                                                      \
+  ".if %c[rows] == 3\n" HEAD_DOT_PAIR(v16, v20, 2, reg, offset)   \
   ".endif\n"
+
+#define HEAD_DOT_FOUR(offset)                                     \
+  "vl8re32.v v24, (%[w])\n"                                       \
+  "addi %[w], %[w], 128\n"                                        \
+  HEAD_DOT_ROWS(v24, offset)                                      \
+  HEAD_DOT_ROWS(v28, offset + 8)                                  \
+  "vl8re32.v v24, (%[w])\n"                                       \
+  "addi %[w], %[w], 128\n"                                        \
+  HEAD_DOT_ROWS(v24, offset + 16)                                 \
+  HEAD_DOT_ROWS(v28, offset + 24)
+
+// clang-format on
 
 // Three hidden rows use six m4 accumulators. Further rows reuse the tile
 // from the private cache in a second or third pass.
 static inline __attribute__((always_inline)) void dot_rows(
     const uint32_t* weights, const HeadDigits* digits, HeadSums* sums,
     int rows) {
+  _Static_assert(HEAD_WORDS % 16 == 0, "Complete groups of 16 words");
   const uint32_t* end = weights + HEAD_WORDS * HEAD_LANES;
   const uint32_t* x0 = digits[0][0];
   const uint32_t* x1 = digits[rows >= 2 ? 1 : 0][0];
@@ -203,22 +228,18 @@ static inline __attribute__((always_inline)) void dot_rows(
       "vmv.v.i v20, 0\n"
       ".endif\n"
       "1:\n"
-      // Each m8 load supplies two disjoint m4 sources. Advance the
-      // digit pointers once per four weight groups.
-      "vl8re32.v v24, (%[w])\n"
-      "addi %[w], %[w], 128\n"
-      HEAD_DOT_ROWS(v24, 0)
-      HEAD_DOT_ROWS(v28, 8)
-      "vl8re32.v v24, (%[w])\n"
-      "addi %[w], %[w], 128\n"
-      HEAD_DOT_ROWS(v24, 16)
-      HEAD_DOT_ROWS(v28, 24)
-      "addi %[a0], %[a0], 32\n"
+      // Each m8 load supplies two disjoint m4 sources. Reuse each
+      // digit pointer for 16 groups (128 bytes) before advancing it.
+      HEAD_DOT_FOUR(0)
+      HEAD_DOT_FOUR(32)
+      HEAD_DOT_FOUR(64)
+      HEAD_DOT_FOUR(96)
+      "addi %[a0], %[a0], 128\n"
       ".if %c[rows] >= 2\n"
-      "addi %[a1], %[a1], 32\n"
+      "addi %[a1], %[a1], 128\n"
       ".endif\n"
       ".if %c[rows] == 3\n"
-      "addi %[a2], %[a2], 32\n"
+      "addi %[a2], %[a2], 128\n"
       ".endif\n"
       "bne %[w], %[end], 1b\n"
       "vse32.v v0, (%[out])\n"
@@ -244,14 +265,16 @@ static inline __attribute__((always_inline)) void dot_rows(
         "v25", "v26", "v27", "v28", "v29", "v30", "v31");
 }
 
+#undef HEAD_DOT_FOUR
 #undef HEAD_DOT_ROWS
 #undef HEAD_DOT_PAIR
+#undef HEAD_LOAD_DIGITS
 
 // Single active row: consume each pair of unpacked words immediately.
 // v8..15 hold the two signed-byte groups in the same order as unpack_tile6.
 // Mask both halves of each e64 lane before switching back to e32,m4.
-static inline void dot_compact_row(const uint8_t* packed, const HeadDigits* digits,
-                                   HeadSums* sums) {
+static inline void dot_compact_row(const uint8_t* packed,
+                                   const HeadDigits* digits, HeadSums* sums) {
   const uint8_t* tail = packed + 2 * HEAD_TILE_WORDS;
   const uint8_t* end = tail;
   const uint32_t* x = (*digits)[0];
@@ -294,10 +317,10 @@ static inline void dot_compact_row(const uint8_t* packed, const HeadDigits* digi
       : [out] "r"(sums), [end] "r"(end), [vl] "r"(32), [mul] "r"(0x400001),
         [hi] "r"(0xc0c0fcfc), [spread] "r"(0x440000),
         [lo] "r"(UINT64_C(0x3c3c00003c3c0000))
-      : "t0", "t1", "t2", "t3", "vl", "vtype", "memory", "v0", "v1", "v2",
-        "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",
-        "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21",
-        "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29");
+      : "t0", "t1", "t2", "t3", "vl", "vtype", "memory", "v0", "v1", "v2", "v3",
+        "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+        "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
+        "v25", "v26", "v27", "v28", "v29");
 }
 
 static inline void unpack_tile6(const uint8_t* packed, uint32_t* unpacked) {
@@ -350,6 +373,73 @@ static inline HeadBest better(HeadBest best, HeadBest candidate) {
     return candidate;
   }
   return best;
+}
+
+// Keep the scalar FP64 bounds and BF16 rounding order. Only tiles that can
+// improve the lower bound need to resolve individual token indices.
+static inline HeadBest score_head_tile(const HeadWeightBounds* weights,
+                                       HeadInputBounds x, const HeadSums sums,
+                                       __bf16* limit, HeadBest best, long col) {
+  // The entry checks e32m4 has 16 lanes, so each e64m4 holds eight.
+  const size_t vl = HEAD_LANES / 2;
+  for (int lane = 0; lane < HEAD_LANES; lane += HEAD_LANES / 2) {
+    const HeadWeightBounds* w = weights + lane;
+    const vfloat32m2_t scale =
+        __riscv_vlse32_v_f32m2(&w->scale, sizeof(*w), vl);
+    const vfloat32m2_t quant_norm =
+        __riscv_vlse32_v_f32m2(&w->quant_norm, sizeof(*w), vl);
+    const vfloat32m2_t error_norm =
+        __riscv_vlse32_v_f32m2(&w->error_norm, sizeof(*w), vl);
+    const vfloat64m4_t low = __riscv_vfwcvt_f_x_v_f64m4(
+        __riscv_vle32_v_i32m2(sums[1] + lane, vl), vl);
+    const vfloat64m4_t high = __riscv_vfwcvt_f_x_v_f64m4(
+        __riscv_vle32_v_i32m2(sums[0] + lane, vl), vl);
+    const vfloat64m4_t dot = __riscv_vfmacc_vf_f64m4(low, 256.0, high, vl);
+    const vfloat64m4_t estimate =
+        __riscv_vfmul_vv_f64m4(__riscv_vfmul_vf_f64m4(dot, x.scale, vl),
+                               __riscv_vfwcvt_f_f_v_f64m4(scale, vl), vl);
+
+    // Cauchy–Schwarz for quantization and a conservative FP32
+    // accumulation bound for both original BF16 projection orders.
+    vfloat64m4_t error = __riscv_vfmul_vf_f64m4(
+        __riscv_vfwcvt_f_f_v_f64m4(quant_norm, vl), x.error_norm, vl);
+    error = __riscv_vfmacc_vf_f64m4(
+        error, x.norm, __riscv_vfwcvt_f_f_v_f64m4(error_norm, vl), vl);
+    // The norm sum rounds to FP32 before promotion in the scalar formula.
+    const vfloat64m4_t total = __riscv_vfwcvt_f_f_v_f64m4(
+        __riscv_vfadd_vv_f32m2(quant_norm, error_norm, vl), vl);
+    error = __riscv_vfmacc_vf_f64m4(
+        error, 0x1p-11, __riscv_vfmul_vf_f64m4(total, x.norm, vl), vl);
+    error = __riscv_vfadd_vf_f64m4(error, 0x1p-100, vl);
+    const vfloat32m2_t upper = __riscv_vfncvt_f_f_w_f32m2(
+        __riscv_vfadd_vv_f64m4(estimate, error, vl), vl);
+    const vfloat32m2_t lower = __riscv_vfncvt_f_f_w_f32m2(
+        __riscv_vfsub_vv_f64m4(estimate, error, vl), vl);
+    __riscv_vse16_v_bf16m1(limit + lane,
+                           __riscv_vfncvtbf16_f_f_w_bf16m1(upper, vl), vl);
+    const vfloat32m2_t rounded = __riscv_vfwcvtbf16_f_f_v_f32m2(
+        __riscv_vfncvtbf16_f_f_w_bf16m1(lower, vl), vl);
+    const vbool16_t improve =
+        __riscv_vmfgt_vf_f32m2_b16(rounded, best.score, vl);
+    if (__riscv_vfirst_m_b16(improve, vl) >= 0) {
+      float scores[HEAD_LANES / 2];
+      __riscv_vse32_v_f32m2(scores, rounded, vl);
+      for (int j = 0; j < HEAD_LANES / 2; ++j) {
+        if (best.score < scores[j]) {
+          best = (HeadBest){(int)(col + lane + j), scores[j]};
+        }
+      }
+    }
+  }
+  return best;
+}
+
+static inline bool reject_head_tile(const __bf16* limit, float lower) {
+  const size_t vl = HEAD_LANES;
+  const vfloat32m4_t scores =
+      __riscv_vfwcvtbf16_f_f_v_f32m4(__riscv_vle16_v_bf16m2(limit, vl), vl);
+  return __riscv_vcpop_m_b8(__riscv_vmflt_vf_f32m4_b8(scores, lower, vl), vl) ==
+         vl;
 }
 
 // Return 1 on success, 0 for unsupported inputs or rounding, -1 for too
@@ -432,23 +522,9 @@ static int greedy_bf16(const __bf16* input, const __bf16* weights,
         }
 
         for (int r = 0; r < active; ++r) {
-          const HeadInputBounds x = inputs[r];
-          __bf16* limit = upper + r * n + col;
-          HeadBest best = local_threshold[r];
-          for (int lane = 0; lane < HEAD_LANES; ++lane) {
-            const HeadWeightBounds w = bounds[col + lane];
-            const double dot = 256.0 * sums[r][0][lane] + sums[r][1][lane];
-            const double estimate = dot * x.scale * w.scale;
-            // Cauchy–Schwarz for quantization and a conservative FP32
-            // accumulation bound for both original BF16 projection orders.
-            const double error =
-                x.norm * w.error_norm + x.error_norm * w.quant_norm +
-                x.norm * (w.quant_norm + w.error_norm) * 0x1p-11 + 0x1p-100;
-            limit[lane] = (__bf16)(float)(estimate + error);
-            const float lower = (float)(__bf16)(float)(estimate - error);
-            if (best.score < lower) best = (HeadBest){(int)(col + lane), lower};
-          }
-          local_threshold[r] = best;
+          local_threshold[r] =
+              score_head_tile(bounds + col, inputs[r], sums[r],
+                              upper + r * n + col, local_threshold[r], col);
         }
       }
 
@@ -480,14 +556,19 @@ static int greedy_bf16(const __bf16* input, const __bf16* weights,
       for (int r = 0; r < active; ++r) {
         const __bf16* limit = upper + r * n;
         const float lower = threshold[r].score;
-        for (long col = start; col < end; ++col) {
-          if ((float)limit[col] < lower) continue;
+        for (long base = start; base < end; base += HEAD_LANES) {
+          // Both bounds are rounded to BF16. Keep ties for exact scoring.
+          if (reject_head_tile(limit + base, lower)) continue;
           if (atomic_load_explicit(counts + r, memory_order_relaxed) >
               HEAD_CANDIDATES)
             break;
-          const unsigned slot =
-              atomic_fetch_add_explicit(counts + r, 1, memory_order_relaxed);
-          if (slot < HEAD_CANDIDATES) candidates[r][slot] = (int)col;
+          for (long col = base; col < base + HEAD_LANES; ++col) {
+            if ((float)limit[col] < lower) continue;
+            const unsigned slot =
+                atomic_fetch_add_explicit(counts + r, 1, memory_order_relaxed);
+            if (slot >= HEAD_CANDIDATES) break;
+            candidates[r][slot] = (int)col;
+          }
         }
       }
 
