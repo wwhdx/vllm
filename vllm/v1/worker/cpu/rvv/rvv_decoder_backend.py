@@ -796,10 +796,13 @@ def decoder_layer_dispatch(
 
     def full_block(layer, hidden, residual, positions, batch, scratch, step, pairs):
         selected = full_plan(layer, batch > 1)
-        if (
-            selected is None
-            or residual is None
-            or hidden.shape != (batch, 2048)
+        if selected is None or residual is None:
+            return None
+        # Within an uninterrupted native region both tensors are private
+        # empty_like outputs of the already checked model input. Eager or
+        # custom code retires pairs and must validate shape and dtype again.
+        if not pairs and (
+            hidden.shape != (batch, 2048)
             or residual.shape != hidden.shape
             or hidden.dtype != torch.bfloat16
             or residual.dtype != torch.bfloat16
@@ -1004,11 +1007,11 @@ def decoder_layer_dispatch(
                 model, input_ids, positions, intermediate_tensors, inputs_embeds
             )
         groups, owners = plan
-        slots_by_metadata: dict[int, tuple[torch.Tensor, int]]
-        slots_by_metadata, layer_slots = {}, {}
+        slots_by_metadata: dict[int, tuple[torch.Tensor, int]] = {}
+        layer_slots = (ctypes.c_void_p * len(owners))()
         # Each metadata object owns one slot tensor. Distinct cache groups
         # can assign different slots to the same request.
-        for layer, _, _, router in owners:
+        for index, (layer, _, _, router) in enumerate(owners):
             if (
                 router.capture_fn is not None
                 or router._routing_replay_out is not None
@@ -1029,7 +1032,7 @@ def decoder_layer_dispatch(
                     )
                 # Keep the tensor alive alongside its pointer for this step.
                 slot = slots_by_metadata[metadata_id] = (state[0], state[0].data_ptr())
-            layer_slots[layer] = slot[1]
+            layer_slots[index] = slot[1]
 
         hidden = (
             model.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
@@ -1068,13 +1071,15 @@ def decoder_layer_dispatch(
             )
         chain_args = (batch,) if packed else ()
         key = "rvv_gdn_moe_batch_chain_blocks" if packed else "rvv_gdn_moe_chain_blocks"
+        # GDN owners are built in chain order. Each call gets a disjoint
+        # span in this invocation's slot table, even after a partial chain.
+        slot_offset = 0
         for layers, entries, encoded, projections, counts in groups:
             done = 0
             if entries is not None:
                 out, res_out = _decode_outputs(hidden, pairs)
-                slots = (ctypes.c_void_p * len(layers))(
-                    *(layer_slots[layer] for layer in layers)
-                )
+                slots = ctypes.byref(layer_slots, slot_offset)
+                slot_offset += len(layers) * ctypes.sizeof(ctypes.c_void_p)
                 op = codec_chain_op if encoded is not None else chain
                 extra: tuple[object, ...] = (
                     (batch, encoded) if encoded is not None else chain_args
