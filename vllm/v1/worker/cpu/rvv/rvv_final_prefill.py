@@ -26,6 +26,8 @@ from vllm.v1.attention.backends.cpu_attn import (
     CPUAttentionMetadata,
 )
 
+from .rvv_decoder_backend import patch_final_prefill
+
 
 def _bf16_key(word):
     bits = word & 0xFFFF
@@ -445,6 +447,6 @@ def final_prefill_dispatch(runner, library, calls, retained_moe=None, bounded_mo
 
     with (
         patch.object(runner.model_state, "prepare_attn", prepare_metadata),
-        patch.object(layer, "forward", forward),
+        patch_final_prefill(layer, forward),
     ):
         yield

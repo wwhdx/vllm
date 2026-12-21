@@ -4,10 +4,12 @@
 """Fuse small Qwen3.6 BF16 decode batches for the RVV benchmark."""
 
 import ctypes
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from functools import cache
 from itertools import groupby
 from threading import local
+from typing import NamedTuple
 from unittest.mock import patch
 
 import torch
@@ -20,6 +22,36 @@ from .rvv_linear_backend import (
 from .rvv_moe_codec import _CodecMatrix, bind_packed_weight_codec
 
 _EncodedWeight = tuple[_CodecMatrix, tuple[torch.Tensor, ...]] | None
+
+
+class _FinalPrefillBinding(NamedTuple):
+    layer: torch.nn.Module
+    wrapper: Callable
+    decoder: Callable
+
+
+@contextmanager
+def patch_final_prefill(layer, wrapper):
+    """The final prefill adapter delegates ordinary decode to this decoder."""
+    binding = None
+    if "forward" not in vars(layer):
+        binding = _FinalPrefillBinding(layer, wrapper, type(layer).forward)
+    with (
+        patch.object(layer, "forward", wrapper),
+        patch.object(layer, "_rvv_final_prefill", binding, create=True),
+    ):
+        yield
+
+
+def _delegates_decode(layer, decoder):
+    binding = vars(layer).get("_rvv_final_prefill")
+    return (
+        type(binding) is _FinalPrefillBinding
+        and binding.layer is layer
+        and binding.wrapper is layer.forward
+        and binding.decoder is decoder
+        and type(layer).forward is decoder
+    )
 
 
 class _ProjectionCodec(ctypes.Structure):
@@ -751,11 +783,18 @@ def decoder_layer_dispatch(
         ):
             return None
         plan, _, router, modules, rotary, attention = selected
+        overridden = "forward" in layer.__dict__
+        if overridden:
+            if not _delegates_decode(layer, forward_block):
+                return None
+            modules = layer.modules()
         if (
             router.capture_fn is not None
             or router._routing_replay_out is not None
             or any(
-                m._forward_hooks or m._forward_pre_hooks or "forward" in m.__dict__
+                m._forward_hooks
+                or m._forward_pre_hooks
+                or (m is not layer and "forward" in m.__dict__)
                 for m in modules
             )
         ):
@@ -764,6 +803,16 @@ def decoder_layer_dispatch(
         context = rvv_attn.resolve(attention, step, batch, mode="packed")
         if context is None:
             return None
+        if overridden:
+            metadata = context[1]
+            if (
+                metadata.use_sdpa_prefill
+                or metadata.pacc_prefill_plan is not None
+                or metadata.rvv_final_kv_only
+                or metadata.rvv_final_moe_rows is not None
+                or metadata.rvv_final_moe_reqs is not None
+            ):
+                return None
         table = rotary._match_cos_sin_cache_dtype(hidden)
         if (
             table.dtype != torch.bfloat16
