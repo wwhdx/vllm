@@ -50,7 +50,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
     get_block_table_width,
 )
-from vllm.v1.outputs import ECConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ECConnectorOutput, ModelRunnerOutput
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.worker.cpu.attn_utils import (
     FastPrefillHelper,
@@ -67,6 +67,7 @@ from vllm.v1.worker.cpu.input_batch import (
     InputBatch,
     InputBuffers,
     combine_sampled_and_draft_tokens,
+    expand_idx_mapping,
     post_update,
     post_update_num_computed_tokens,
     prepare_pos_seq_lens,
@@ -107,6 +108,7 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor | None
     finished_req_ids: set[str]
     ec_connector_output: ECConnectorOutput | None
+    model_positions: torch.Tensor | None = None
 
 
 @dataclass
@@ -126,9 +128,14 @@ class LayeredPrefill:
 
 
 def sort_batch_req_ids(
-    num_tokens_per_req: dict[str, int], decode_query_len: int
+    num_tokens_per_req: dict[str, int],
+    decode_query_len: int,
+    draft_tokens: dict[str, list[int]] | None = None,
 ) -> list[str]:
+    draft_tokens = draft_tokens or {}
+    # Verification/decode rows lead, then short extensions, then prefills.
     key = lambda r: (
+        not draft_tokens.get(r),
         (num := num_tokens_per_req[r]) != decode_query_len,
         num,
     )
@@ -195,13 +202,32 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
         # General request states.
+        self.num_speculative_tokens = vllm_config.num_speculative_tokens
         self.req_states = CPURequestState(
             max_num_reqs=self.max_num_reqs,
             max_model_len=self.max_model_len,
             max_num_batched_tokens=self.max_num_tokens,
             vocab_size=self.vocab_size,
             device=self.device,
+            num_speculative_tokens=self.num_speculative_tokens,
         )
+        speculative_config = vllm_config.speculative_config
+        self.speculator = None
+        if speculative_config is not None:
+            if (
+                speculative_config.method != "mtp"
+                or speculative_config.num_speculative_tokens != 1
+            ):
+                raise NotImplementedError(
+                    "CPU Model Runner V2 without Triton only supports "
+                    "method='mtp' with num_speculative_tokens=1."
+                )
+            from vllm.v1.worker.cpu.rvv.rvv_mtp_speculator import (
+                RVVMtpSpeculator,
+            )
+
+            self.speculator = RVVMtpSpeculator(self, vllm_config, self.device)
+        self._last_execute_started: float | None = None
 
         # Pooling models.
         self.is_pooling_model = self.model_config.runner_type == "pooling"
@@ -268,6 +294,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                     vllm_config=self.vllm_config,
                     model_config=self.vllm_config.model_config,
                 )
+                if self.speculator is not None:
+                    self.speculator.load_model(self.model)
             if self.lora_config:
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
@@ -284,11 +312,14 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
-        self.decode_query_len = self.model_state.num_new_sampled_tokens_per_step
-        if self.decode_query_len != 1:
+        self.decode_query_len = (
+            self.model_state.num_new_sampled_tokens_per_step
+            + self.num_speculative_tokens
+        )
+        if self.decode_query_len not in (1, 2):
             raise NotImplementedError(
                 "CPU Model Runner V2 without Triton supports one sampled "
-                "token per decode step."
+                "token per decode step, plus at most one MTP draft token."
             )
 
         if self.is_last_pp_rank and not self.is_pooling_model:
@@ -302,6 +333,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 "use_fp64_gumbel": self.model_config.use_fp64_gumbel,
                 "enable_trace_replay": self.model_config.enable_trace_replay,
                 "return_sampling_mask": self.model_config.return_sampling_mask,
+                "num_speculative_tokens": self.num_speculative_tokens,
             }
             if self.vllm_config.watermark_config is None:
                 self.sampler = CPUSampler(**sampler_kwargs)
@@ -355,7 +387,18 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         return self.model
 
     def get_draft_model(self) -> torch.nn.Module | None:
-        return None
+        speculator = getattr(self, "speculator", None)
+        return speculator.model if speculator is not None else None
+
+    def take_draft_token_ids(self) -> DraftTokenIds | None:
+        speculator = getattr(self, "speculator", None)
+        if speculator is None:
+            return None
+        return speculator.take_draft_token_ids()
+
+    def get_mtp_metrics(self) -> dict[str, Any] | None:
+        speculator = getattr(self, "speculator", None)
+        return speculator.get_metrics() if speculator is not None else None
 
     def reload_weights(
         self,
@@ -622,6 +665,9 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             self.pooling_runner.release_late_interaction_query_cache(query_keys)
 
     def _remove_request(self, req_id: str) -> bool:
+        speculator = getattr(self, "speculator", None)
+        if speculator is not None:
+            speculator.remove_request(req_id)
         self.model_state.remove_request(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -663,6 +709,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 self.postprocess_sampled(**outputs)
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        speculator = getattr(self, "speculator", None)
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
 
@@ -681,6 +728,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if speculator is not None:
+                speculator.add_request(req_id, req_index, new_req_data.sampling_params)
 
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None
@@ -761,8 +810,21 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 num_reqs, num_toks, max_query_len, decode_graph_eligible=True
             )
 
+        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
-        req_ids = sort_batch_req_ids(num_tokens_per_req, self.decode_query_len)
+        req_ids = sort_batch_req_ids(
+            num_tokens_per_req,
+            self.model_state.num_new_sampled_tokens_per_step,
+            draft_tokens,
+        )
+
+        num_draft_tokens_np = None
+        if draft_tokens:
+            num_draft_tokens_np = np.fromiter(
+                (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
+                dtype=np.int32,
+                count=num_reqs,
+            )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
         num_scheduled_tokens = np.fromiter(numtoks_iter, dtype=np.int32, count=num_reqs)
@@ -785,6 +847,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         if has_prefill:
             # One new prompt token over existing context runs as a decode.
             num_new_tokens = num_scheduled_tokens
+            if num_draft_tokens_np is not None:
+                num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
             decode_graph_eligible = bool(
@@ -803,6 +867,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             prefill_runs_as_decode_np=prefill_runs_as_decode_np,
             decode_graph_eligible=decode_graph_eligible,
             max_seq_len_np=max_seq_len_np,
+            num_draft_tokens_np=num_draft_tokens_np,
         )
         return batch_state, get_uniform_decode_token_count(
             num_reqs, num_toks, max_query_len, decode_graph_eligible
@@ -833,10 +898,46 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             num_reqs, dtype=torch.int32, device=self.device
         )
 
-        cu_num_logits = torch.arange(
-            num_reqs + 1, dtype=torch.int32, device=self.device
-        )
-        cu_num_logits_np = cu_num_logits.numpy()
+        draft_tokens_map = scheduler_output.scheduled_spec_decode_tokens
+        for req_id, tokens in draft_tokens_map.items():
+            req_idx = self.req_states.req_id_to_index.get(req_id)
+            if req_idx is None or not tokens:
+                continue
+            width = self.req_states.draft_tokens.shape[1]
+            if width <= 0:
+                continue
+            n = min(len(tokens), width)
+            self.req_states.draft_tokens[req_idx, :n] = torch.tensor(
+                tokens[:n], dtype=torch.int64, device=self.device
+            )
+
+        num_new_sampled = self.model_state.num_new_sampled_tokens_per_step
+        num_draft_tokens_np = batch_req_state.num_draft_tokens_np
+        has_spec_tokens = bool(draft_tokens_map)
+        if has_spec_tokens:
+            if num_draft_tokens_np is None:
+                num_draft_tokens_np = np.zeros(num_reqs, dtype=np.int32)
+            total_draft_tokens = int(num_draft_tokens_np.sum())
+            total_num_logits = num_reqs * num_new_sampled + total_draft_tokens
+            num_logits_np = num_draft_tokens_np + num_new_sampled
+            assert (num_scheduled_tokens >= num_logits_np).all(), (
+                f"num_scheduled_tokens {num_scheduled_tokens} smaller than "
+                f"logit rows {num_logits_np}"
+            )
+            cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
+            cu_num_logits_np[0] = 0
+            np.cumsum(num_logits_np, out=cu_num_logits_np[1:])
+            cu_num_logits = torch.from_numpy(cu_num_logits_np).to(self.device)
+            expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
+                idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
+            )
+        else:
+            total_draft_tokens = 0
+            total_num_logits = num_reqs
+            cu_num_logits = torch.arange(
+                num_reqs + 1, dtype=torch.int32, device=self.device
+            )
+            cu_num_logits_np = cu_num_logits.numpy()
 
         query_start_loc = buffers.query_start_loc[: num_reqs + 1]
         query_start_loc_np = query_start_loc.numpy()
@@ -869,10 +970,10 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             query_start_loc,
             seq_lens,
             self.req_states.prefill_len,
-            self.req_states.last_sampled_tokens[:, :0],
+            self.req_states.draft_tokens,
             cu_num_logits,
-            num_reqs,
-            self.model_state.num_new_sampled_tokens_per_step,
+            total_num_logits,
+            num_new_sampled,
         )
 
         fast_prefill = None
@@ -924,6 +1025,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             ),
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
+            num_draft_tokens=total_draft_tokens,
+            num_draft_tokens_per_req=(num_draft_tokens_np if has_spec_tokens else None),
         )
 
     def prepare_attn(
@@ -1096,6 +1199,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         *,
         layered_prefill: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        if not dummy_run and getattr(self, "speculator", None) is not None:
+            self._last_execute_started = time.perf_counter()
         prefill_buffers = None
         if layered_prefill:
             assert not dummy_run and self.supports_layered_prefill()
@@ -1291,6 +1396,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             hidden_states=hidden_states,
             finished_req_ids=scheduler_output.finished_req_ids,
             ec_connector_output=ec_connector_output,
+            model_positions=model_inputs.get("positions"),
         )
 
         return output_intermediate_tensors
@@ -1306,6 +1412,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = self.execute_model_state.hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
         ec_connector_output = self.execute_model_state.ec_connector_output
+        model_positions = self.execute_model_state.model_positions
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -1387,6 +1494,44 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             num_rejected,
             input_batch.query_start_loc,
         )
+        if input_batch.num_draft_tokens:
+            self.model_state.postprocess_state(input_batch.idx_mapping, num_rejected)
+
+        step_duration = None
+        started = getattr(self, "_last_execute_started", None)
+        if started is not None:
+            step_duration = time.perf_counter() - started
+            self._last_execute_started = None
+        speculator = getattr(self, "speculator", None)
+        if speculator is not None and not self.is_pooling_model:
+            draft_counts = input_batch.num_draft_tokens_per_req
+            proposed = int(draft_counts.sum()) if draft_counts is not None else 0
+            if proposed > 0:
+                rejected = int(num_rejected.sum().item())
+                accepted = max(proposed - rejected, 0)
+                speculator.record_verification_step(
+                    proposed=proposed,
+                    accepted=accepted,
+                    verify_time_s=step_duration
+                    if not input_batch.has_prefill
+                    else None,
+                    active_requests=input_batch.num_reqs,
+                )
+            elif (
+                not input_batch.has_prefill
+                and input_batch.num_reqs > 0
+                and step_duration is not None
+            ):
+                speculator.record_normal_step(
+                    step_duration, active_requests=input_batch.num_reqs
+                )
+            speculator.stage_step(
+                hidden_states=hidden_states,
+                input_batch=input_batch,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                positions=model_positions,
+            )
 
         model_runner_output.ec_connector_output = ec_connector_output
         if (
@@ -1440,6 +1585,10 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         """Release CPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
         self.discard_layered_prefill()
+        speculator = getattr(self, "speculator", None)
+        if speculator is not None:
+            speculator.shutdown()
+            self.speculator = None
         self._prefill_buffers = None
         set_offloader(None)
         self.fast_prefill = None

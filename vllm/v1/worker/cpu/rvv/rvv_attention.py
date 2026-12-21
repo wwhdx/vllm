@@ -64,7 +64,7 @@ class RVVQKVGAttention:
         step: _Step | None,
         batch: int,
         *,
-        mode: Literal["packed", "decode", "prefill"] = "decode",
+        mode: Literal["packed", "decode", "prefill", "verify"] = "decode",
     ) -> _Binding | None:
         """Return a binding only when this layer may bypass Attention.forward.
 
@@ -103,12 +103,15 @@ class RVVQKVGAttention:
             type(metadata) is not CPUAttentionMetadata
             or slots is None
             or metadata.num_actual_tokens != batch
-            or (mode != "prefill" and metadata.max_query_len != 1)
+            or (
+                mode != "prefill"
+                and metadata.max_query_len != (2 if mode == "verify" else 1)
+            )
         ):
             return None
         packed = self.packed_decode
         if (
-            mode == "prefill"
+            mode in ("prefill", "verify")
             or not 1 <= batch <= 8
             or getattr(layer, "isa", None) != "rvv"
             or metadata.scheduler_metadata is None
@@ -122,6 +125,13 @@ class RVVQKVGAttention:
         ):
             packed = None
         if mode == "packed" and packed is None:
+            return None
+        if mode == "verify" and (
+            not metadata.causal
+            or metadata.use_sdpa_prefill
+            or metadata.pacc_prefill_plan is not None
+            or metadata.dynamic_causal is not None
+        ):
             return None
         return impl, metadata, slots, packed
 
@@ -165,20 +175,31 @@ class RVVQKVGAttention:
         if context is None:
             q, k, v, gate = qkvg.split((4096, 512, 512, 4096), dim=-1)
             return layer(q, k, v), gate
-        impl, metadata, slots, packed = context
+        _, _, _, packed = context
         output = qkvg.new_empty((batch, 4096))
         if packed is not None and self.decode(layer, qkvg, context, output):
             return output, qkvg.narrow(1, 5120, 4096)
 
+        self.update_and_run(layer, qkvg, context, output)
+        key = "rvv_full_attn_eager_decode"
+        self.calls[key] = self.calls.get(key, 0) + 1
+        return output, qkvg.narrow(1, 5120, 4096)
+
+    def update_and_run(
+        self,
+        layer: Attention,
+        qkvg: torch.Tensor,
+        binding: _Binding,
+        output: torch.Tensor,
+    ) -> None:
+        impl, metadata, slots, _ = binding
         kv_cache = layer.kv_cache
+        batch = qkvg.size(0)
         # Eager decode can resolve KV state once and run the same C++ kernels
         # in order. The opaque ops track the write dependency for compilation.
-        q, k, v, gate = qkvg.split((4096, 512, 512, 4096), dim=-1)
+        q, k, v, _ = qkvg.split((4096, 512, 512, 4096), dim=-1)
         q = q.view(batch, 16, 256)
         k = k.view(batch, 2, 256)
         v = v.view(batch, 2, 256)
         impl.do_kv_cache_update(layer, k, v, kv_cache, slots)
         impl.forward(layer, q, k, v, kv_cache, metadata, output=output.view_as(q))
-        key = "rvv_full_attn_eager_decode"
-        self.calls[key] = self.calls.get(key, 0) + 1
-        return output, gate

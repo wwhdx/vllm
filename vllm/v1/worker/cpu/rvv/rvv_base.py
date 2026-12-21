@@ -16,6 +16,7 @@ from vllm.logger import init_logger
 from vllm.utils.rvv_defaults import pacc_enabled
 from vllm.utils.rvv_profile import (
     RVVProfile,
+    is_rvv_mtp_speculation,
     supports_rvv_execution,
     supports_rvv_hardware,
 )
@@ -59,14 +60,34 @@ class RVVWorkerBase(CPUWorker):
             raise ValueError(f"The RVV worker requires the {profile.name} profile")
         if not config.model_config.enforce_eager:
             raise ValueError(f"The {profile.name} RVV worker requires --enforce-eager")
+        spec = config.speculative_config
+        spec_model = getattr(spec, "model", None) if spec is not None else None
+        target_model = getattr(config.model_config, "model", None)
+        target_weights = getattr(config.model_config, "model_weights", None)
+        if spec_model in (target_model, target_weights):
+            spec_model = None
+        mtp = spec is not None and is_rvv_mtp_speculation(
+            speculative_method=spec.method,
+            num_speculative_tokens=spec.num_speculative_tokens,
+            async_scheduling=bool(config.scheduler_config.async_scheduling),
+            speculative_model=spec_model,
+        )
         if not supports_rvv_execution(
             world_size=config.parallel_config.world_size_across_dp,
-            speculative=config.speculative_config is not None,
+            speculative=spec is not None,
+            speculative_method=spec.method if spec is not None else None,
+            num_speculative_tokens=(
+                spec.num_speculative_tokens if spec is not None else None
+            ),
+            speculative_model=spec_model,
+            async_scheduling=bool(config.scheduler_config.async_scheduling),
             kv_transfer=config.kv_transfer_config is not None,
             lora=config.lora_config is not None,
         ):
             raise ValueError(
-                "RVV requires one worker without speculation, KV transfer or LoRA"
+                "RVV requires one worker without KV transfer or LoRA, and "
+                "only MTP with num_speculative_tokens=1 under synchronous "
+                "scheduling is supported for speculation"
             )
 
         override = os.environ.get("RVV_CPU_LIBRARY")
@@ -77,7 +98,15 @@ class RVVWorkerBase(CPUWorker):
         bundled = profile.has_bundled_libraries()
         prefix = config.cache_config.enable_prefix_caching
         chunked = config.scheduler_config.enable_chunked_prefill
-        if prefix != chunked or (prefix and not (profile.hybrid_cache and bundled)):
+        if mtp:
+            if prefix or config.cache_config.mamba_cache_mode == "align":
+                raise ValueError(
+                    "MTP requires prefix caching and GDN boundary checkpoints "
+                    "to be disabled for this RVV worker"
+                )
+        elif prefix != chunked:
+            raise ValueError("Incompatible cache settings for this RVV worker")
+        if prefix and not (profile.hybrid_cache and bundled):
             raise ValueError("Incompatible cache settings for this RVV worker")
 
         router = profile.router

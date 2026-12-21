@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
@@ -46,6 +46,67 @@ MAX_COMPACT_SUPPORT = 2048
 
 def get_num_nans(logits: torch.Tensor) -> torch.Tensor:
     return torch.isnan(logits).sum(dim=1, dtype=torch.int32)
+
+
+def greedy_argmax_cpu(logits: torch.Tensor) -> torch.Tensor:
+    """Argmax matching the CPU greedy kernel's NaN/ tie handling."""
+    return logits.masked_fill(logits.isnan(), float("-inf")).argmax(dim=-1)
+
+
+def verify_greedy_spec_tokens(
+    logits: torch.Tensor,
+    input_batch: InputBatch,
+    req_states: CPURequestState,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Greedy target verification for scheduled draft tokens.
+
+    Returns ``(sampled_token_ids, num_sampled, num_rejected)`` with shape
+    ``[num_reqs, max_logits_per_req]`` for the token rows.  Rejected drafts
+    keep only the first position's target token; an accepted draft emits the
+    draft plus the second position's bonus token.
+    """
+    cu = input_batch.cu_num_logits_np
+    row_counts = np.diff(cu).astype(np.int64)
+    num_reqs = input_batch.num_reqs
+    width = max(1, int(row_counts.max(initial=1)))
+    device = logits.device
+    sampled = torch.zeros((num_reqs, width), dtype=torch.int64, device=device)
+    num_sampled = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+    num_rejected = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+    if logits.shape[0] == 0:
+        return sampled, num_sampled, num_rejected
+
+    winners = greedy_argmax_cpu(logits)
+    seq_lens_np = input_batch.seq_lens.detach().cpu().numpy()
+    prefill_len_np = req_states.prefill_len.detach().cpu().numpy()
+    idx_mapping_np = input_batch.idx_mapping_np
+    input_ids_np = input_batch.input_ids.detach().cpu().numpy()
+    logits_indices_np = input_batch.logits_indices.detach().cpu().numpy()
+    for row in range(num_reqs):
+        req_idx = int(idx_mapping_np[row])
+        count = int(row_counts[row])
+        if count <= 0:
+            continue
+        offset = int(cu[row])
+        if seq_lens_np[row] < prefill_len_np[req_idx]:
+            # Chunked prefill produces no output token.
+            continue
+        target0 = int(winners[offset])
+        if count == 1:
+            sampled[row, 0] = target0
+            num_sampled[row] = 1
+            continue
+        draft_position = int(logits_indices_np[offset + 1])
+        draft_token = int(input_ids_np[draft_position])
+        if count == 2 and target0 == draft_token:
+            sampled[row, 0] = draft_token
+            sampled[row, 1] = int(winners[offset + 1])
+            num_sampled[row] = 2
+        else:
+            sampled[row, 0] = target0
+            num_sampled[row] = 1
+            num_rejected[row] = count - 1
+    return sampled, num_sampled, num_rejected
 
 
 class CPUThinkingBudgetState:
@@ -555,8 +616,10 @@ class CPUSampler:
         use_fp64_gumbel: bool = False,
         enable_trace_replay: bool = False,
         return_sampling_mask: bool = False,
+        num_speculative_tokens: int = 0,
     ):
         self.logprobs_mode = logprobs_mode
+        self.num_speculative_tokens = num_speculative_tokens
         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
         self.use_fp64_gumbel = use_fp64_gumbel
 
@@ -615,7 +678,94 @@ class CPUSampler:
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
         return num_logprobs, max_token_ids
 
+    def _can_verify_greedy(self, input_batch: InputBatch) -> bool:
+        indices = input_batch.idx_mapping_np
+        if self.compute_nans or self.return_sampling_mask:
+            return False
+        if self.get_logprobs_dims(indices) is not None:
+            return False
+        if np.any(self.needs_logits_processing[indices]):
+            return False
+        state = self.sampling_states
+        if np.any(state.temperature_np[indices] != 0.0):
+            return False
+        if np.any(state.top_k_np[indices] != self.sampling_states.vocab_size):
+            return False
+        if np.any(state.top_p_np[indices] != 1.0):
+            return False
+        if np.any(state.min_p_np[indices] != 0.0):
+            return False
+        return self.trace_replay_state is None
+
+    def _reject_all_drafts(
+        self, logits: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput:
+        """Fallback: reject scheduled drafts and sample only row zero."""
+        cu = input_batch.cu_num_logits_np
+        num_reqs = input_batch.num_reqs
+        first_rows = torch.from_numpy(cu[:num_reqs].astype(np.int64)).to(logits.device)
+        single_logits = logits.index_select(0, first_rows)
+        single_batch = replace(
+            input_batch,
+            cu_num_logits=torch.arange(
+                num_reqs + 1, dtype=torch.int32, device=logits.device
+            ),
+            cu_num_logits_np=np.arange(num_reqs + 1, dtype=np.int32),
+            logits_indices=input_batch.logits_indices.index_select(0, first_rows),
+            expanded_idx_mapping=input_batch.idx_mapping,
+            expanded_local_pos=torch.zeros(
+                num_reqs, dtype=torch.int32, device=logits.device
+            ),
+            num_draft_tokens=0,
+            num_draft_tokens_per_req=None,
+        )
+        output = self._sample_standard(single_logits, single_batch)
+        if input_batch.num_draft_tokens_per_req is not None:
+            drafts = torch.from_numpy(
+                input_batch.num_draft_tokens_per_req.astype(np.int32)
+            ).to(logits.device)
+        else:
+            drafts = torch.zeros(num_reqs, dtype=torch.int32, device=logits.device)
+        # Chunked prefill rows still produce no token and no rollback.
+        is_chunked = (
+            single_batch.seq_lens[:num_reqs]
+            < self.req_states.prefill_len[single_batch.idx_mapping]
+        )
+        # For non-chunked rows: reject every scheduled draft; keep one token.
+        output.num_rejected.copy_(
+            torch.where(
+                is_chunked,
+                output.num_rejected.new_zeros(num_reqs),
+                drafts,
+            )
+        )
+        return output
+
     def __call__(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
+        cu = input_batch.cu_num_logits_np
+        has_spec_rows = (
+            input_batch.num_draft_tokens > 0
+            or input_batch.num_draft_tokens_per_req is not None
+            or (len(cu) > 1 and int(np.diff(cu).max(initial=0)) > 1)
+        )
+        if has_spec_rows:
+            if self._can_verify_greedy(input_batch):
+                sampled, num_sampled, num_rejected = verify_greedy_spec_tokens(
+                    logits, input_batch, self.req_states
+                )
+                return SamplerOutput(
+                    sampled_token_ids=sampled,
+                    logprobs_tensors=None,
+                    num_nans=None,
+                    num_sampled=num_sampled,
+                    num_rejected=num_rejected,
+                )
+            return self._reject_all_drafts(logits, input_batch)
+        return self._sample_standard(logits, input_batch)
+
+    def _sample_standard(
+        self, logits: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput:
         expanded_idx_mapping = input_batch.expanded_idx_mapping
         idx_mapping = input_batch.idx_mapping
         idx_mapping_np = input_batch.idx_mapping_np

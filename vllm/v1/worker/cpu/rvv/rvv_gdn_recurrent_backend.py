@@ -3,6 +3,7 @@
 
 """Run a cache-resident GDN recurrence for compatible BF16 prefills."""
 
+import contextlib
 import ctypes
 import os
 from collections.abc import Callable
@@ -51,6 +52,35 @@ def bind_gdn_state_batch_copy(library: ctypes.CDLL, calls: dict[str, int]):
     return copy_batch
 
 
+def bind_gdn_decode_pair_slots(library: ctypes.CDLL, calls: dict[str, int]):
+    """Bind the two-position GDN kernel that stores both rollback slots.
+
+    The incoming slots receive the state after the second position while
+    ``first_slots`` receive the state after the first position.  Callers keep
+    the request's active slot in column zero of the block table and swap the
+    two columns after a rejected draft.
+    """
+    native = getattr(library, "rvv_gdn_decode_pair_slots_bf16", None)
+    if native is None:
+        return None
+    native.restype = ctypes.c_int
+    native.argtypes = (
+        [ctypes.c_void_p] * 13
+        + [ctypes.c_long] * 11
+        + [ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p]
+    )
+
+    def run(*args):
+        written = native(*args)
+        if written:
+            calls["rvv_gdn_decode_pair_slots"] = (
+                calls.get("rvv_gdn_decode_pair_slots", 0) + 1
+            )
+        return written
+
+    return run
+
+
 @contextmanager
 def gdn_blocked_state_dispatch(library: ctypes.CDLL, calls: dict[str, int], config):
     from vllm import _cpu_ops as ops
@@ -62,6 +92,14 @@ def gdn_blocked_state_dispatch(library: ctypes.CDLL, calls: dict[str, int], conf
     _, state_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
         model.dtype, cache_config.mamba_cache_dtype, cache_config.mamba_ssm_cache_dtype
     )
+    speculative = config.speculative_config
+    mtp_ok = speculative is None or (
+        speculative.method == "mtp"
+        and speculative.num_speculative_tokens == 1
+        and not getattr(
+            getattr(config, "scheduler_config", None), "async_scheduling", False
+        )
+    )
     if (
         text.model_type != "qwen3_5_moe_text"
         or model.dtype != torch.bfloat16
@@ -70,13 +108,13 @@ def gdn_blocked_state_dispatch(library: ctypes.CDLL, calls: dict[str, int], conf
         or getattr(text, "linear_value_head_dim", None) != 128
         or getattr(text, "linear_num_value_heads", None) != 32
         or config.parallel_config.world_size != 1
-        or config.speculative_config is not None
+        or not mtp_ok
         or config.kv_transfer_config is not None
     ):
         raise ValueError(
             "RVV_GDN_BLOCKED_STATE requires single-worker Qwen3.6 BF16 with "
-            "32 FP32 recurrent heads of width 128, with speculative decoding "
-            "and KV transfer disabled"
+            "32 FP32 recurrent heads of width 128, without KV transfer; only "
+            "MTP with num_speculative_tokens=1 is allowed for speculation"
         )
 
     select = getattr(library, "rvv_gdn_set_blocked_state", None)
@@ -135,6 +173,7 @@ def gdn_blocked_state_dispatch(library: ctypes.CDLL, calls: dict[str, int], conf
 
     prefill = ops.chunk_gated_delta_rule_cpu
     decode = ops.fused_sigmoid_gating_delta_rule_update_cpu
+    spec_decode = getattr(ops, "fused_sigmoid_gating_delta_rule_update_spec_cpu", None)
 
     def prefill_fallback(*args, **kwargs):
         state = args[5] if len(args) > 5 else kwargs["initial_state"]
@@ -148,12 +187,32 @@ def gdn_blocked_state_dispatch(library: ctypes.CDLL, calls: dict[str, int], conf
         with key_major(state, slots, "rvv_gdn_decode_reordered_slots"):
             return decode(*args, **kwargs)
 
-    with (
+    def spec_decode_fallback(*args, **kwargs):
+        assert spec_decode is not None
+        state = args[7] if len(args) > 7 else kwargs["initial_state_source"]
+        slots = args[8] if len(args) > 8 else kwargs["spec_state_indices"]
+        if slots.ndim == 2:
+            slots = slots.reshape(-1)
+        with key_major(state, slots, "rvv_gdn_spec_reordered_slots"):
+            return spec_decode(*args, **kwargs)
+
+    patches = [
         patch.object(ops, "chunk_gated_delta_rule_cpu", prefill_fallback),
         patch.object(
             ops, "fused_sigmoid_gating_delta_rule_update_cpu", decode_fallback
         ),
-    ):
+    ]
+    if spec_decode is not None:
+        patches.append(
+            patch.object(
+                ops,
+                "fused_sigmoid_gating_delta_rule_update_spec_cpu",
+                spec_decode_fallback,
+            )
+        )
+    with contextlib.ExitStack() as stack:
+        for item in patches:
+            stack.enter_context(item)
         yield activate
 
 
@@ -272,7 +331,7 @@ def _run_native_checkpoints(op, args, offsets, slots, dimensions, plan):
     sequences = slots.numel()
     starts = offsets.tolist()
     counts = [0] * (sequences + 1)
-    records = []
+    records: list[int] = []
     for sequence, position, slot in plan:
         counts[sequence + 1] += 1
         records.extend((starts[sequence] + position, slot))
@@ -311,10 +370,12 @@ def gdn_recurrent_dispatch(
         if pacc.gdn_recurrent_strided is not None:
             strided_tail = getattr(library, "rvv_gdn_recurrent_tail_strided_bf16", None)
     # Keep the PACC route when only the packed entry points are available.
-    use_strided = strided_op is not None and (
-        packed_tail is None or strided_tail is not None
-    )
-    op = strided_op if use_strided else library.rvv_gdn_recurrent_bf16
+    if strided_op is not None and (packed_tail is None or strided_tail is not None):
+        op = strided_op
+        use_strided = True
+    else:
+        op = library.rvv_gdn_recurrent_bf16
+        use_strided = False
     op.restype = None
     op.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_long] * (6 if use_strided else 5)
     run_recurrent: Callable[..., None] = op
@@ -649,7 +710,12 @@ def gdn_recurrent_dispatch(
             initial_state.data_ptr(),
             out.data_ptr(),
         )
-        dimensions = (heads, value_heads, width, initial_state.stride(0))
+        dimensions: tuple[int, ...] = (
+            heads,
+            value_heads,
+            width,
+            initial_state.stride(0),
+        )
         if use_strided:
             dimensions += (value.stride(-3),)
         with scope:
@@ -857,9 +923,17 @@ def gdn_decode_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
 
 
 @contextmanager
-def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
+def gdn_layer_dispatch(
+    library: ctypes.CDLL,
+    calls: dict[str, int],
+    *,
+    pair_projections: dict[tuple[torch.nn.Module, bool], int] | None = None,
+):
     """Fuse Qwen3.6 decode and reuse GDN output storage during prefill."""
-    from vllm.forward_context import get_forward_context
+    from vllm.forward_context import (
+        get_forward_context,
+        is_forward_context_available,
+    )
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
@@ -874,6 +948,7 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
     single_op.restype = ctypes.c_int
     arguments = [ctypes.c_void_p] * 13 + [ctypes.c_long] * 10
     single_op.argtypes = [*arguments, ctypes.c_float]
+    pair_slots_op = bind_gdn_decode_pair_slots(library, calls)
     batch_op = getattr(library, "rvv_gdn_batch_bf16", None)
     max_batch = small_batch_limit(library)
     if batch_op is not None:
@@ -908,23 +983,26 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
             return None
         projections = (layer.in_proj_qkvz, layer.in_proj_ba, layer.out_proj)
         layout = "rvv_packed" if packed else "rvv_decode"
-        kernels = tuple(
+        qkvz_kernel, ba_kernel, out_kernel = tuple(
             getattr(getattr(proj, "cpu_linear", None), layout, None)
             for proj in projections
         )
-        if any(kernel is None for kernel in kernels):
+        if qkvz_kernel is None or ba_kernel is None or out_kernel is None:
             return None
-        qkvz, ba, out = (kernel.weight for kernel in kernels)
         weights = (
-            qkvz,
-            ba,
+            qkvz_kernel.weight,
+            ba_kernel.weight,
             layer.conv1d.weight,
             layer.A_log,
             layer.dt_bias,
             norm.weight,
-            out,
+            out_kernel.weight,
         )
-        projection_shapes = ((12288, 2048), (64, 2048), (2048, 4096))
+        projection_shapes: tuple[tuple[int, ...], ...] = (
+            (12288, 2048),
+            (64, 2048),
+            (2048, 4096),
+        )
         if packed:
             projection_shapes = tuple(
                 ((n + tile - 1) // tile, k, tile) for n, k in projection_shapes
@@ -956,12 +1034,47 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
             return None
         return weights, norm.weight.dtype == torch.float32, norm.eps
 
-    def decode_state(layer, batch):
-        metadata = get_forward_context().attn_metadata
-        meta = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
-        # Mixed steps bypass layer fusion. To fuse their decode rows, slice
-        # the GDN state indices and CPU attention metadata for the same rows.
+    def verification_slots(context, meta, batch):
         if (
+            not isinstance(meta, GDNAttentionMetadata)
+            or not meta.spec_uses_fixed_slots
+            or is_conv_state_dim_first()
+            or meta.num_prefills
+            or meta.num_decodes
+            or not 1 <= meta.num_spec_decodes <= 8
+            or meta.num_spec_decode_tokens != batch
+            or batch != 2 * meta.num_spec_decodes
+            or meta.spec_state_indices_tensor is None
+            or meta.spec_state_indices_tensor.ndim != 2
+            or meta.spec_state_indices_tensor.shape[1] < 2
+            or meta.uniform_spec_sequence_length not in (None, 2)
+        ):
+            return None
+        slot_tables = context.additional_kwargs.setdefault(
+            "rvv_gdn_verification_slots", {}
+        )
+        key = id(meta)
+        if key not in slot_tables:
+            requests = meta.num_spec_decodes
+            indices = meta.spec_state_indices_tensor[:requests, :2]
+            slot_tables[key] = (
+                indices.to(torch.int32).T.contiguous()
+                if indices.device.type == "cpu"
+                and indices.shape[0] == requests
+                and not bool((indices < 0).any())
+                else None
+            )
+        return slot_tables[key]
+
+    def decode_state(layer, batch, *, verify=False):
+        context = get_forward_context()
+        metadata = context.attn_metadata
+        meta = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
+        if verify:
+            slots = verification_slots(context, meta, batch)
+            if slots is None:
+                return None
+        elif (
             not isinstance(meta, GDNAttentionMetadata)
             or meta.num_prefills
             or meta.num_spec_decodes
@@ -972,15 +1085,16 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
             or meta.num_accepted_tokens is not None
         ):
             return None
-        slots = meta.non_spec_state_indices_tensor
-        if (
-            slots is None
-            or slots.shape != (batch,)
-            or slots.device.type != "cpu"
-            or slots.dtype != torch.int32
-            or not slots.is_contiguous()
-        ):
-            return None
+        else:
+            slots = meta.non_spec_state_indices_tensor
+            if (
+                slots is None
+                or slots.shape != (batch,)
+                or slots.device.type != "cpu"
+                or slots.dtype != torch.int32
+                or not slots.is_contiguous()
+            ):
+                return None
 
         conv_state, state = layer.kv_cache[:2]
         if not is_conv_state_dim_first():
@@ -988,7 +1102,8 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
         conv_strides = conv_state.stride()
         state_strides = state.stride()
         if (
-            conv_state.shape[1:] != (8192, 3)
+            conv_state.shape[1] != 8192
+            or conv_state.shape[2] < 3
             or conv_strides[1:] not in ((3, 1), (1, 8192))
             or conv_strides[0] < 8192 * 3
             or conv_state.device.type != "cpu"
@@ -1028,6 +1143,74 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
             qkvz_workspace.core_output = output
         return output[:batch]
 
+    def pair_uniform_spec(layer, hidden_states):
+        if pair_slots_op is None or not is_forward_context_available():
+            return None
+        batch = hidden_states.size(0)
+        if not 2 <= batch <= 16 or batch % 2:
+            return None
+        cache_state = decode_state(layer, batch, verify=True)
+        if cache_state is None:
+            return None
+        state_indices, conv_state, state, conv_strides, state_stride = cache_state
+        requests = batch // 2
+        slots, first_slots = state_indices.unbind()
+        # A single pair uses row-major GEMV. Multiple pairs share the packed
+        # weight tiles used by batched decode.
+        packed = requests > 1
+        selected = plan(layer, packed)
+        if selected is None:
+            return None
+        projections = (
+            pair_projections.get((layer, packed))
+            if pair_projections is not None
+            else None
+        )
+        weights, fp32_norm, epsilon = selected
+        # The native pair kernel interleaves positions across requests:
+        # rows [0, requests) hold position zero, rows [requests, 2 * requests)
+        # hold position one.  Convert from the request-major model batch.
+        paired = hidden_states
+        if packed:
+            paired = (
+                hidden_states.view(requests, 2, 2048)
+                .transpose(0, 1)
+                .reshape(batch, 2048)
+            )
+        output = torch.empty_like(hidden_states)
+        scope = (
+            torch.profiler.record_function("vllm.cpu.rvv_gdn_decode_pair_slots")
+            if torch.autograd._profiler_enabled()
+            else nullcontext()
+        )
+        with scope:
+            written = pair_slots_op(
+                paired.data_ptr(),
+                *(tensor.data_ptr() for tensor in weights),
+                silu.data_ptr(),
+                conv_state.data_ptr(),
+                state.data_ptr(),
+                slots.data_ptr(),
+                output.data_ptr(),
+                2048,
+                16,
+                32,
+                128,
+                min(conv_state.size(0), state.size(0)),
+                *conv_strides,
+                state_stride,
+                fp32_norm,
+                requests,
+                epsilon,
+                projections,
+                first_slots.data_ptr(),
+            )
+        if not written:
+            return None
+        if packed:
+            return output.view(2, requests, 2048).transpose(0, 1).reshape(batch, 2048)
+        return output
+
     def forward(layer, hidden_states):
         if (
             hidden_states.ndim != 2
@@ -1038,6 +1221,9 @@ def gdn_layer_dispatch(library: ctypes.CDLL, calls: dict[str, int]):
         ):
             return baseline(layer, hidden_states)
         batch = hidden_states.size(0)
+        paired = pair_uniform_spec(layer, hidden_states)
+        if paired is not None:
+            return paired
         if batch == 1:
             op, key = single_op, "rvv_gdn_layer"
         elif batch_op is not None and 2 <= batch <= max_batch:

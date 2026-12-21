@@ -142,6 +142,10 @@ class DefaultModelState(ModelState):
                 span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
             )
 
+        if model_specific_attn_metadata is None:
+            model_specific_attn_metadata = self.get_model_specific_attn_metadata(
+                input_batch
+            )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,

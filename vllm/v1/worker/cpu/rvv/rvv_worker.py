@@ -6,6 +6,8 @@
 import os
 from contextlib import nullcontext
 
+from torch.nn import Module
+
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.rvv_defaults import RVVDefaults, rvv_enabled
@@ -33,6 +35,10 @@ logger = init_logger(__name__)
 
 class RVVCPUWorker(RVVWorkerBase):
     rvv_profile = QWEN36
+
+    def get_mtp_metrics(self):
+        get_metrics = getattr(self.model_runner, "get_mtp_metrics", None)
+        return get_metrics() if get_metrics is not None else None
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         runtime = self.resolve_rvv_runtime(
@@ -154,9 +160,15 @@ class RVVCPUWorker(RVVWorkerBase):
                 runtime_hooks.enter_context(
                     gdn_decode_dispatch(library, self._rvv_calls)
                 )
+            gdn_bindings = None
+            pair_projections: dict[tuple[Module, bool], int] | None = (
+                {} if self.vllm_config.speculative_config is not None else None
+            )
             if fuse_decoder or os.environ.get("RVV_GDN_LAYER", default_kernel) == "1":
                 gdn_bindings = runtime_hooks.enter_context(
-                    gdn_layer_dispatch(library, self._rvv_calls)
+                    gdn_layer_dispatch(
+                        library, self._rvv_calls, pair_projections=pair_projections
+                    )
                 )
             prepare_decoder = None
             if fuse_decoder:
@@ -169,6 +181,7 @@ class RVVCPUWorker(RVVWorkerBase):
                         codec=codec,
                         projection_codec=options.gdn_projection,
                         attention_projection_codec=options.attn_projection,
+                        pair_projections=pair_projections,
                     )
                 )
             if os.environ.get("RVV_ROPE", default_kernel) == "1":

@@ -105,6 +105,11 @@ class InputBatch:
     # existing context and so compute exactly like decodes.
     prefill_runs_as_decode_np: np.ndarray | None = None
 
+    # Sum of draft tokens scheduled across requests.
+    num_draft_tokens: int = 0
+    # [num_reqs] number of draft tokens scheduled for each request, if any.
+    num_draft_tokens_per_req: np.ndarray | None = None
+
     @classmethod
     def make_dummy(
         cls,
@@ -211,6 +216,33 @@ class BatchReqState(NamedTuple):
     has_prefill: bool
     prefill_runs_as_decode_np: np.ndarray | None  # [num_reqs]
     decode_graph_eligible: bool
+    num_draft_tokens_np: np.ndarray | None = None  # [num_reqs]
+
+
+def expand_idx_mapping(
+    idx_mapping: torch.Tensor,
+    total_num_logits: int,
+    cu_num_logits: torch.Tensor,
+    max_expand_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand one request index per scoring logit row (CPU implementation)."""
+    del max_expand_len
+    num_reqs = idx_mapping.shape[0]
+    if num_reqs == 0:
+        return (
+            idx_mapping.new_empty(0),
+            torch.empty(0, dtype=torch.int32, device=idx_mapping.device),
+        )
+    lengths = (cu_num_logits[1 : num_reqs + 1] - cu_num_logits[:num_reqs]).long()
+    expanded = torch.repeat_interleave(idx_mapping.long(), lengths)
+    if expanded.numel() != total_num_logits:
+        raise ValueError(
+            f"Expanded logit rows {expanded.numel()} != {total_num_logits}"
+        )
+    starts = torch.repeat_interleave(cu_num_logits[:num_reqs].long(), lengths)
+    rows = torch.arange(total_num_logits, dtype=torch.int64, device=idx_mapping.device)
+    local_pos = (rows - starts).to(torch.int32)
+    return expanded, local_pos
 
 
 def prepare_prefill_inputs(

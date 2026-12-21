@@ -2327,8 +2327,14 @@ class EngineArgs:
             from vllm.utils.rvv_registry import resolve_rvv_plan
 
             rvv_plan = resolve_rvv_plan(self, model_config)
-            self.enable_chunked_prefill = rvv_plan.hybrid_cache
-            self.enable_prefix_caching = rvv_plan.hybrid_cache
+            if rvv_plan.profile is not None and rvv_plan.mtp:
+                # MTP Phase 0/1 uses an independent draft KV cache and rejects
+                # prefix caching and GDN boundary checkpoints. Chunked prefill
+                # remains available when requested.
+                self.enable_prefix_caching = False
+            else:
+                self.enable_chunked_prefill = rvv_plan.hybrid_cache
+                self.enable_prefix_caching = rvv_plan.hybrid_cache
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
         layer_types = getattr(model_config.hf_text_config, "layer_types", None)
@@ -2687,6 +2693,8 @@ class EngineArgs:
                 model_config,
                 parallel_config,
                 speculative=speculative_config is not None,
+                speculative_config=speculative_config,
+                async_scheduling=bool(self.async_scheduling),
             )
         diffusion_config = self.create_diffusion_config()
         watermark_config = self.create_watermark_config()

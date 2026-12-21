@@ -14,7 +14,7 @@ enum {
   HEAD_K = 2048,
   HEAD_LANES = 16,
   HEAD_WORDS = HEAD_K / 4,
-  HEAD_MAX_ROWS = 8,
+  HEAD_MAX_ROWS = 16,
   HEAD_CANDIDATES = 1024,
   HEAD_TILE_WORDS = HEAD_WORDS * HEAD_LANES,
   HEAD_TILE_BYTES_6 = HEAD_TILE_WORDS * 3,
@@ -362,9 +362,9 @@ static inline float batch_score(const __bf16* x, const __bf16* w) {
   return (float)(__bf16)sum;
 }
 
-static inline float exact_score(const __bf16* x, const __bf16* w, long rows) {
-  return rows == 1 ? (float)gemv_dot_bf16(x, w, HEAD_K, HEAD_LANES)
-                   : batch_score(x, w);
+static inline float exact_score(const __bf16* x, const __bf16* w, bool gemv) {
+  return gemv ? (float)gemv_dot_bf16(x, w, HEAD_K, HEAD_LANES)
+              : batch_score(x, w);
 }
 
 static inline HeadBest better(HeadBest best, HeadBest candidate) {
@@ -447,7 +447,7 @@ static inline bool reject_head_tile(const __bf16* limit, float lower) {
 static int greedy_bf16(const __bf16* input, const __bf16* weights,
                        const void* packed, const HeadWeightBounds* bounds,
                        __bf16* upper, int64_t* winners, long n, long rows,
-                       bool compact) {
+                       bool compact, bool use_gemv) {
   if (n <= 0 || n % HEAD_LANES || n > INT_MAX || rows < 1 ||
       rows > HEAD_MAX_ROWS || fegetround() != FE_TONEAREST ||
       __riscv_vsetvlmax_e32m4() != HEAD_LANES) {
@@ -549,7 +549,7 @@ static int greedy_bf16(const __bf16* input, const __bf16* weights,
           const __bf16* x = input + input_row[r] * HEAD_K;
           const __bf16* w = weights + (long)threshold[r].token * HEAD_K;
           threshold[r].score =
-              fmaxf(threshold[r].score, exact_score(x, w, rows));
+              fmaxf(threshold[r].score, exact_score(x, w, use_gemv));
         }
       }
 
@@ -591,7 +591,7 @@ static int greedy_bf16(const __bf16* input, const __bf16* weights,
           for (unsigned slot = tid; slot < count; slot += team) {
             const int token = candidates[r][slot];
             const __bf16* w = weights + (long)token * HEAD_K;
-            const float score = exact_score(x, w, rows);
+            const float score = exact_score(x, w, use_gemv);
             best = better(best, (HeadBest){token, score});
           }
           local_best[r] = best;
@@ -614,7 +614,15 @@ int rvv_lm_head_greedy_bf16(const __bf16* input, const __bf16* weights,
                             const HeadWeightBounds* bounds, __bf16* upper,
                             int64_t* winners, long n, long rows) {
   return greedy_bf16(input, weights, packed, bounds, upper, winners, n, rows,
-                     false);
+                     false, rows == 1);
+}
+
+int rvv_lm_head_greedy_verify_bf16(
+    const __bf16* input, const __bf16* weights, const uint32_t* packed,
+    const HeadWeightBounds* bounds, __bf16* upper, int64_t* winners,
+    long n, long rows, long use_gemv) {
+  return greedy_bf16(input, weights, packed, bounds, upper, winners, n, rows,
+                     false, use_gemv != 0);
 }
 
 int rvv_lm_head_greedy6_bf16(const __bf16* input, const __bf16* weights,
@@ -622,5 +630,5 @@ int rvv_lm_head_greedy6_bf16(const __bf16* input, const __bf16* weights,
                              const HeadWeightBounds* bounds, __bf16* upper,
                              int64_t* winners, long n, long rows) {
   return greedy_bf16(input, weights, packed, bounds, upper, winners, n, rows,
-                     true);
+                     true, rows == 1);
 }

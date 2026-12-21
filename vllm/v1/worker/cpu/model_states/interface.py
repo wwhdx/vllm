@@ -115,6 +115,20 @@ class ModelState(ABC):
         across block boundaries. No-op by default."""
         return None
 
+    def get_model_specific_attn_metadata(
+        self, input_batch: InputBatch
+    ) -> ModelSpecificAttnMetadata | None:
+        """Optional per-step attention metadata for speculative decoding."""
+        return None
+
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_rejected: torch.Tensor,
+    ) -> None:
+        """Hook run after sampling to commit model-specific per-request state."""
+        return None
+
     @abstractmethod
     def prepare_inputs_embeds(
         self,

@@ -5,13 +5,50 @@
 
 import ctypes
 import os
+from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 import torch
 
 from .rvv_linear_backend import small_batch_limit
 from .rvv_memory import huge_page_size, private_buffer
+
+_DRAFT_SEGMENTS = frozenset({"mtp", "draft", "draft_model", "eagle", "eagle_head"})
+
+
+def _is_draft_layer(layer) -> bool:
+    name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", "")
+    if not isinstance(name, str) or not name:
+        return False
+    return bool(_DRAFT_SEGMENTS.intersection(name.split(".")))
+
+
+@contextmanager
+def draft_expert_encoding(enabled: bool = False):
+    """Opt out of encoding draft-model experts into resident codec buffers.
+
+    The one-layer MTP draft has the same 256-expert shape as target layers.
+    Encoding it by default would add another copy of its experts to resident
+    memory and startup time for no first-stage benefit.
+    """
+    previous = os.environ.get("RVV_MTP_ENCODE_DRAFT_EXPERTS")
+    if enabled:
+        os.environ["RVV_MTP_ENCODE_DRAFT_EXPERTS"] = "1"
+    else:
+        os.environ.pop("RVV_MTP_ENCODE_DRAFT_EXPERTS", None)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("RVV_MTP_ENCODE_DRAFT_EXPERTS", None)
+        else:
+            os.environ["RVV_MTP_ENCODE_DRAFT_EXPERTS"] = previous
+
+
+def draft_expert_encoding_enabled() -> bool:
+    return os.environ.get("RVV_MTP_ENCODE_DRAFT_EXPERTS") == "1"
 
 
 class _CodecMatrix(ctypes.Structure):
@@ -199,8 +236,25 @@ class ExpertCodec:
         self.compact_gate = compact_gate
         self.compact_down = compact_down
         self.payload_page_size = _expert_codec_page_size()
-        self.storage = {}
-        self._packed_weights = {}
+        self.storage: dict[
+            tuple[int, int],
+            tuple[
+                _PackedExpertWeights,
+                torch.Tensor,
+                torch.Tensor,
+                tuple[torch.Tensor, ...],
+                tuple[torch.Tensor, ...],
+            ],
+        ] = {}
+        self._packed_weights: dict[
+            tuple[int, int],
+            tuple[
+                torch.Tensor,
+                torch.Tensor | None,
+                tuple[torch.Tensor, ...],
+                tuple[torch.Tensor, ...],
+            ],
+        ] = {}
         self.plan = library.rvv_plan_12bit_weights
         self.plan.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_long] * 2
         self.plan.restype = ctypes.c_uint64
@@ -277,37 +331,39 @@ class ExpertCodec:
         return ctypes.addressof(encoded[0]) if encoded is not None else None
 
     def down_tiles(self, gate_up: int, down: int) -> int:
-        return ctypes.addressof(self.storage[gate_up, down][0].packed_down_codec)
+        descriptor = cast(_TileExpertWeights, self.storage[gate_up, down][0])
+        return ctypes.addressof(descriptor.packed_down_codec)
 
     def attach_packed(
         self, gate_up: int, down: int, packed: tuple[torch.Tensor, torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         key = gate_up, down
         encoded = self.storage.get(key)
+        down_weight: torch.Tensor | None
         gate, down_weight = packed
         if encoded is not None:
             descriptor = encoded[0]
             descriptor.packed_gate_up = gate.data_ptr()
             descriptor.packed_down = down_weight.data_ptr()
-            compact_gate = ()
+            compact_gate: tuple[torch.Tensor, ...] = ()
             if self.compact_gate:
                 tile_elements = gate.size(-2) * gate.size(-1)
                 compact_gate = self._encode(
                     gate.view(-1, tile_elements), tile_kind="gate"
                 )
-                descriptor.packed_gate = _CodecMatrix(
+                cast(_CompactExpertWeights, descriptor).packed_gate = _CodecMatrix(
                     *(t.data_ptr() for t in compact_gate)
                 )
                 if compact_gate:
                     count = "rvv_compact_packed_gate_layers"
                     self.calls[count] = self.calls.get(count, 0) + 1
-            compact_down = ()
+            compact_down: tuple[torch.Tensor, ...] = ()
             if self.compact_down:
                 tile_elements = down_weight.size(-2) * down_weight.size(-1)
                 compact_down = self._encode(
                     down_weight.view(-1, tile_elements), tile_kind="down"
                 )
-                descriptor.packed_down_codec = _CodecMatrix(
+                cast(_TileExpertWeights, descriptor).packed_down_codec = _CodecMatrix(
                     *(t.data_ptr() for t in compact_down)
                 )
                 if compact_down:
@@ -332,8 +388,14 @@ class ExpertCodec:
 
         prepare = CPUUnquantizedExperts.process_weights_after_loading
 
+        calls = self.calls
+
         def load(experts, layer):
             prepare(experts, layer)
+            if _is_draft_layer(layer) and not draft_expert_encoding_enabled():
+                skipped = "rvv_moe_codec_draft_layers_skipped"
+                calls[skipped] = calls.get(skipped, 0) + 1
+                return
             w1, w2 = layer.w13_weight, layer.w2_weight
             if (
                 not experts._cpu_reference
@@ -353,6 +415,7 @@ class ExpertCodec:
             if not gate_up:
                 return
             down = self._encode(w2)
+            descriptor: type[_PackedExpertWeights]
             if self.compact_down:
                 descriptor = _TileExpertWeights
             elif self.compact_gate:

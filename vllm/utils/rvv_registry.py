@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 from vllm.utils.rvv_defaults import rvv_enabled
-from vllm.utils.rvv_profile import RVVProfile, supports_rvv_execution
+from vllm.utils.rvv_profile import (
+    RVVProfile,
+    is_rvv_mtp_speculation,
+    supports_rvv_execution,
+)
 from vllm.utils.rvv_qwen36 import QWEN36
 
 if TYPE_CHECKING:
@@ -25,6 +29,7 @@ RVV_PROFILES = (QWEN36,)
 class RVVPlan:
     profile: RVVProfile | None = None
     hybrid_cache: bool = False
+    mtp: bool = False
 
     def configure_worker(
         self,
@@ -32,14 +37,44 @@ class RVVPlan:
         parallel: "ParallelConfig",
         *,
         speculative: bool,
+        speculative_config=None,
+        async_scheduling: bool = False,
     ) -> None:
         if self.profile is None:
             return
         # The final parallel and speculative configs are created after the cache.
-        if parallel.world_size_across_dp != 1 or speculative:
-            raise ValueError(
-                "RVV requires a single worker without speculative decoding"
-            )
+        if parallel.world_size_across_dp != 1:
+            raise ValueError("RVV requires a single worker")
+        if speculative:
+            if speculative_config is None:
+                if not self.mtp:
+                    raise ValueError(
+                        "RVV requires a single worker without speculative decoding"
+                    )
+            elif not is_rvv_mtp_speculation(
+                speculative_method=speculative_config.method,
+                num_speculative_tokens=speculative_config.num_speculative_tokens,
+                async_scheduling=async_scheduling,
+                speculative_model=(
+                    None
+                    if getattr(speculative_config, "model", None)
+                    in (
+                        getattr(model, "model", None),
+                        getattr(model, "model_weights", None),
+                    )
+                    else getattr(speculative_config, "model", None)
+                ),
+            ):
+                raise ValueError(
+                    "RVV speculative decoding requires method='mtp' with "
+                    "num_speculative_tokens=1 and synchronous scheduling"
+                )
+            if not self.mtp and self.hybrid_cache:
+                # A plan resolved with the hybrid prefix cache cannot switch
+                # to MTP later, because MTP requires prefix caching disabled.
+                raise ValueError(
+                    "The RVV hybrid-cache plan cannot enable MTP speculation"
+                )
         if parallel.worker_cls == "auto":
             parallel.worker_cls = self.profile.worker_cls
             model.enforce_eager = True
@@ -48,8 +83,40 @@ class RVVPlan:
             )
 
 
+def _speculative_settings(
+    args: "EngineArgs",
+) -> tuple[bool, str | None, int | None, str | None, bool]:
+    spec = args.speculative_config
+    if isinstance(spec, str):
+        import json
+
+        spec = json.loads(spec)
+    spec = spec or {}
+    method = args.spec_method if args.spec_method is not None else spec.get("method")
+    tokens = (
+        args.spec_tokens
+        if args.spec_tokens is not None
+        else spec.get("num_speculative_tokens")
+    )
+    model = args.spec_model if args.spec_model is not None else spec.get("model")
+    if model is not None and model == args.model:
+        model = None
+    present = any(
+        v is not None
+        for v in (
+            args.speculative_config,
+            args.spec_method,
+            args.spec_model,
+            args.spec_tokens,
+        )
+    )
+    async_scheduling = bool(args.async_scheduling)
+    return present, method, tokens, model, async_scheduling
+
+
 def _supports_execution(args: "EngineArgs") -> bool:
     # --spec-* shorthand is folded into speculative_config later.
+    speculative, method, tokens, model, async_scheduling = _speculative_settings(args)
     return supports_rvv_execution(
         world_size=(
             args.tensor_parallel_size
@@ -57,15 +124,11 @@ def _supports_execution(args: "EngineArgs") -> bool:
             * args.prefill_context_parallel_size
             * args.data_parallel_size
         ),
-        speculative=any(
-            v is not None
-            for v in (
-                args.speculative_config,
-                args.spec_method,
-                args.spec_model,
-                args.spec_tokens,
-            )
-        ),
+        speculative=speculative,
+        speculative_method=method,
+        num_speculative_tokens=tokens,
+        speculative_model=model,
+        async_scheduling=async_scheduling,
         kv_transfer=args.kv_transfer_config is not None,
         lora=args.enable_lora,
     )
@@ -112,10 +175,23 @@ def resolve_rvv_plan(
         logger.debug("Bundled %s RVV libraries or hardware unavailable.", profile.name)
         return RVVPlan()
 
+    speculative, method, tokens, model, async_scheduling = _speculative_settings(args)
+    mtp = bool(
+        speculative
+        and is_rvv_mtp_speculation(
+            speculative_method=method,
+            num_speculative_tokens=tokens,
+            async_scheduling=async_scheduling,
+            speculative_model=model,
+        )
+    )
+    # The first MTP stage disables prefix caching and GDN boundary
+    # checkpoints. Keep chunked prefill available for long prompts.
     hybrid_cache = bool(
-        profile.hybrid_cache
+        not mtp
+        and profile.hybrid_cache
         and cache_requested
         and args.enable_chunked_prefill
         and args.enable_prefix_caching
     )
-    return RVVPlan(profile, hybrid_cache)
+    return RVVPlan(profile, hybrid_cache, mtp)

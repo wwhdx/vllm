@@ -916,9 +916,22 @@ Set a flag to `0` to disable it or `1` to request it explicitly before startup.
 | Chunked prefill and prefix caching | `RVV_HYBRID_CACHE_PROBE` |
 
 The engine selects the worker and hybrid cache policy before sizing caches.
-Both chunked prefill and prefix caching must be enabled together.
+For ordinary RVV decoding, enable chunked prefill and prefix caching together.
 `RVV_HYBRID_CACHE_PROBE=1` still requires a compatible bundled profile.
 Setting it to `0` keeps the RVV worker and disables both cache features.
+
+The Qwen3.6-35B-A3B BF16 profile supports its checkpoint's MTP head with
+one draft token, one worker, text-only generation, and synchronous scheduling.
+The RVV worker disables prefix caching and uses an independent draft KV cache.
+Chunked prefill is available with MTP. Greedy requests use draft verification
+and other sampling modes use ordinary decoding.
+
+```bash
+vllm serve /path/to/Qwen3.6-35B-A3B-BF16 \
+  --language-model-only --no-async-scheduling --max-num-seqs 8 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
+```
+
 Custom CPU libraries and routers require explicit worker selection.
 
 Disabling blocked state also disables automatic checkpoints. Disabling

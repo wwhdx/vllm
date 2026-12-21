@@ -128,6 +128,7 @@ def decoder_layer_dispatch(
     codec=None,
     projection_codec: bool = False,
     attention_projection_codec: bool = False,
+    pair_projections: dict[tuple[torch.nn.Module, bool], int] | None = None,
 ):
     from vllm.distributed import get_pp_group
     from vllm.forward_context import get_forward_context
@@ -135,6 +136,7 @@ def decoder_layer_dispatch(
     from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
     from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5Model
     from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
     from .rvv_attention import RVVQKVGAttention
 
@@ -147,6 +149,20 @@ def decoder_layer_dispatch(
     attn_output = library.rvv_full_attention_output_bf16
     attn_output.restype = None
     attn_output.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_long] * 2
+    pair_attn_input = getattr(library, "rvv_full_attention_pair_input_bf16", None)
+    pair_attn_output = getattr(library, "rvv_full_attention_pair_output_bf16", None)
+    if pair_attn_input is not None and pair_attn_output is not None:
+        pair_attn_input.restype = ctypes.c_int
+        pair_attn_input.argtypes = (
+            [ctypes.c_void_p] * 7
+            + [ctypes.c_long] * 10
+            + [ctypes.c_float] * 2
+            + [ctypes.c_void_p]
+        )
+        pair_attn_output.restype = None
+        pair_attn_output.argtypes = (
+            [ctypes.c_void_p] * 5 + [ctypes.c_long] * 3 + [ctypes.c_void_p]
+        )
     if attention_projection_codec:
         if not hasattr(library, "rvv_full_attention_input_codec_bf16") or not hasattr(
             library, "rvv_full_attention_output_codec_bf16"
@@ -202,6 +218,18 @@ def decoder_layer_dispatch(
     if batch_chain_op is not None:
         batch_chain_op.restype = ctypes.c_int
         batch_chain_op.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_long] * 2
+    verify_chain_op = (
+        getattr(library, "rvv_gdn_moe_chain_verify_bf16", None)
+        if pair_projections is not None
+        else None
+    )
+    if verify_chain_op is not None:
+        verify_chain_op.restype = ctypes.c_int
+        verify_chain_op.argtypes = (
+            [ctypes.c_void_p] * 8
+            + [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_long]
+            + [ctypes.c_void_p] * 2
+        )
     codec_chain_op = None
     # Expert codec layout values match rvv_decoder_layer.c.
     expert_layout = 0
@@ -307,6 +335,8 @@ def decoder_layer_dispatch(
                         )
                     )
                     projection_weights[layer, packed] = (descriptor, matrices)
+                    if pair_projections is not None:
+                        pair_projections[linear, packed] = ctypes.addressof(descriptor)
                     for entry in matrices:
                         if entry is not None:
                             count += 1
@@ -517,7 +547,21 @@ def decoder_layer_dispatch(
         ):
             return original_attn(layer, positions, hidden_states)
         batch = hidden_states.size(0)
-        packed = batch > 1
+        paired = False
+        if (
+            batch == 2
+            and pair_projections is not None
+            and pair_attn_input is not None
+            and pair_attn_output is not None
+        ):
+            step = rvv_attn.current()
+            metadata = step[1].get(layer.attn.layer_name) if step is not None else None
+            paired = (
+                metadata is not None
+                and metadata.max_query_len == 2
+                and metadata.seq_lens.numel() == 1
+            )
+        packed = batch > 1 and not paired
         if (
             not 1 <= batch <= max_batch
             or (packed and not batch_attention)
@@ -552,14 +596,19 @@ def decoder_layer_dispatch(
             return original_attn(layer, positions, hidden_states)
         qkvg = torch.empty((batch, 9216), dtype=torch.bfloat16)
         input_op = batch_attn_input if packed else attn_input
-        input_tail = (batch, positions.stride(-1)) if packed else ()
+        input_tail: tuple[int, ...] = (batch, positions.stride(-1)) if packed else ()
         qkv_codec, out_codec = (
             (None, None)
             if packed
             else attention_projection_weights.get(layer, (None, None))
         )
         input_codec_args: tuple[object, ...] = ()
-        if qkv_codec is not None:
+        if paired:
+            assert pair_attn_input is not None
+            input_op = pair_attn_input
+            input_tail = (positions.stride(-1),)
+            input_codec_args = (ctypes.byref(qkv_codec[0]) if qkv_codec else None,)
+        elif qkv_codec is not None:
             input_op = attn_codec_input
             input_codec_args = (ctypes.byref(qkv_codec[0]),)
         if not input_op(
@@ -601,7 +650,14 @@ def decoder_layer_dispatch(
             output = torch.empty_like(hidden_states)
             output_op = batch_attn_output if packed else attn_output
             output_tail: tuple[object, ...] = (batch, gate.stride(0)) if packed else ()
-            if out_codec is not None:
+            if paired:
+                assert pair_attn_output is not None
+                output_op = pair_attn_output
+                output_tail = (
+                    gate.stride(0),
+                    ctypes.byref(out_codec[0]) if out_codec else None,
+                )
+            elif out_codec is not None:
                 output_op = attn_codec_output
                 output_tail = (ctypes.byref(out_codec[0]),)
                 used_codec = True
@@ -616,7 +672,10 @@ def decoder_layer_dispatch(
         if used_codec:
             key = "rvv_attn_projection_codec_layers"
             calls[key] = calls.get(key, 0) + 1
-        key = "rvv_full_attn_batch_layer" if packed else "rvv_full_attn_layer"
+        if paired:
+            key = "rvv_full_attn_pair_layer"
+        else:
+            key = "rvv_full_attn_batch_layer" if packed else "rvv_full_attn_layer"
         calls[key] = calls.get(key, 0) + 1
         return output
 
@@ -746,6 +805,15 @@ def decoder_layer_dispatch(
         begin.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_long] * 4
         end.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_long]
         begin.restype = end.restype = ctypes.c_int
+    verify_begin = getattr(library, "rvv_full_verify_begin_bf16", None)
+    verify_end = getattr(library, "rvv_full_verify_end_bf16", None)
+    if full_decode and verify_begin is not None and verify_end is not None:
+        verify_begin.argtypes = begin.argtypes
+        verify_end.argtypes = end.argtypes
+        verify_begin.restype = verify_end.restype = ctypes.c_int
+        full_verify = True
+    else:
+        full_verify = False
 
     @cache
     def full_plan(layer, packed):
@@ -807,8 +875,10 @@ def decoder_layer_dispatch(
         modules = (layer, *norms, attn, layer.mlp)
         return plan, weights, runner.router, modules, attn.rotary_emb, attn.attn
 
-    def full_block(layer, hidden, residual, positions, batch, scratch, step, pairs):
-        selected = full_plan(layer, batch > 1)
+    def full_block(
+        layer, hidden, residual, positions, batch, scratch, step, pairs, *, verify=False
+    ):
+        selected = full_plan(layer, batch > (2 if verify else 1))
         if selected is None or residual is None:
             return None
         # Within an uninterrupted native region both tensors are private
@@ -841,7 +911,9 @@ def decoder_layer_dispatch(
             ):
                 return None
         # Reject unsupported decode semantics before doing norm and projection.
-        context = rvv_attn.resolve(attention, step, batch, mode="packed")
+        context = rvv_attn.resolve(
+            attention, step, batch, mode="verify" if verify else "packed"
+        )
         if context is None:
             return None
         if overridden:
@@ -869,7 +941,10 @@ def decoder_layer_dispatch(
         plan_ref = ctypes.byref(plan)
         strides = positions.stride()
         skip_ptr = skip.data_ptr()
-        if not begin(
+        begin_op = verify_begin if verify else begin
+        end_op = verify_end if verify else end
+        assert begin_op is not None and end_op is not None
+        if not begin_op(
             plan_ref,
             hidden.data_ptr(),
             residual.data_ptr(),
@@ -885,11 +960,13 @@ def decoder_layer_dispatch(
             return None
         # A rejected packed call has not touched KV. The eager path can
         # run the original block from the unchanged hidden state.
-        if not rvv_attn.decode(attention, rows, context, value):
+        if verify:
+            rvv_attn.update_and_run(attention, rows, context, value)
+        elif not rvv_attn.decode(attention, rows, context, value):
             return None
         pair = _decode_outputs(hidden, pairs)
         out, res_out = pair
-        status = end(
+        status = end_op(
             plan_ref,
             value.data_ptr(),
             rows.data_ptr(),
@@ -902,14 +979,14 @@ def decoder_layer_dispatch(
         )
         if status < 0:
             raise RuntimeError("Invalid full attention decode batch")
-        calls["rvv_full_decode_blocks"] = calls.get("rvv_full_decode_blocks", 0) + 1
+        key = "rvv_full_verify_blocks" if verify else "rvv_full_decode_blocks"
+        calls[key] = calls.get(key, 0) + 1
         if status:
             return pair
         pairs.clear()
         return layer.mlp(out), res_out
 
-    def prepare_chains(model, batch):
-        packed = batch > 1
+    def prepare_chains(model, batch, packed, verify):
         groups: list[
             tuple[
                 tuple[Qwen3_5DecoderLayer, ...],
@@ -933,7 +1010,7 @@ def decoder_layer_dispatch(
                 if plan is None:
                     return None
                 linear = gdn_owner(layer)
-                state = decode_state(linear, batch)
+                state = decode_state(linear, batch, verify=verify)
                 if state is None:
                     return None
                 router, norm, weights, moe, types, eps = plan
@@ -983,8 +1060,7 @@ def decoder_layer_dispatch(
         model, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
     ):
         batch = positions.shape[-1]
-        packed = batch > 1
-        chain = batch_chain_op if packed else chain_op
+        chain = batch_chain_op if batch > 1 else chain_op
         if (
             type(model) is not Qwen3_5Model
             or not model.do_not_compile
@@ -1008,6 +1084,18 @@ def decoder_layer_dispatch(
             return original_model(
                 model, input_ids, positions, intermediate_tensors, inputs_embeds
             )
+        verify = (
+            verify_chain_op is not None
+            and 2 <= batch <= 16
+            and batch % 2 == 0
+            and any(
+                isinstance(meta, GDNAttentionMetadata)
+                and meta.spec_uses_fixed_slots
+                and meta.num_spec_decodes * 2 == batch
+                for meta in metadata.values()
+            )
+        )
+        packed = batch > (2 if verify else 1)
         plan = model_chains.get((model, packed))
         if plan is not None:
             for layer, linear, conv, ssm, _ in plan[1]:
@@ -1018,14 +1106,15 @@ def decoder_layer_dispatch(
                     plan = None
                     break
         if plan is None:
-            plan = prepare_chains(model, batch)
+            plan = prepare_chains(model, batch, packed, verify)
         if plan is None:
             return original_model(
                 model, input_ids, positions, intermediate_tensors, inputs_embeds
             )
         groups, owners = plan
-        slots_by_metadata: dict[int, tuple[torch.Tensor, int]] = {}
+        slots_by_metadata: dict[int, tuple[torch.Tensor, int, int | None]] = {}
         layer_slots = (ctypes.c_void_p * len(owners))()
+        first_slots = (ctypes.c_void_p * len(owners))() if verify else None
         # Each metadata object owns one slot tensor. Distinct cache groups
         # can assign different slots to the same request.
         for index, (layer, linear, _, _, router) in enumerate(owners):
@@ -1042,14 +1131,21 @@ def decoder_layer_dispatch(
             metadata_id = id(meta)
             slot = slots_by_metadata.get(metadata_id)
             if slot is None:
-                state = decode_state(linear, batch)
+                state = decode_state(linear, batch, verify=verify)
                 if state is None:
                     return original_model(
                         model, input_ids, positions, intermediate_tensors, inputs_embeds
                     )
                 # Keep the tensor alive alongside its pointer for this step.
-                slot = slots_by_metadata[metadata_id] = (state[0], state[0].data_ptr())
+                indices = state[0]
+                slot = slots_by_metadata[metadata_id] = (
+                    indices,
+                    indices.data_ptr(),
+                    indices[1].data_ptr() if verify else None,
+                )
             layer_slots[index] = slot[1]
+            if first_slots is not None:
+                first_slots[index] = slot[2]
 
         hidden = (
             model.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
@@ -1065,9 +1161,11 @@ def decoder_layer_dispatch(
             )
         residual = None
         use_full = (
-            full_decode
-            and packed_decode is not None
-            and batch <= 8
+            (
+                full_verify
+                if verify
+                else full_decode and packed_decode is not None and batch <= 8
+            )
             and positions.device.type == "cpu"
             and positions.dtype == torch.int64
             and positions.shape in ((batch,), (3, batch))
@@ -1088,6 +1186,8 @@ def decoder_layer_dispatch(
             )
         chain_args = (batch,) if packed else ()
         key = "rvv_gdn_moe_batch_chain_blocks" if packed else "rvv_gdn_moe_chain_blocks"
+        if verify:
+            key = "rvv_gdn_moe_verify_chain_blocks"
         # GDN owners are built in chain order. Each call gets a disjoint
         # span in this invocation's slot table, even after a partial chain.
         slot_offset = 0
@@ -1096,16 +1196,25 @@ def decoder_layer_dispatch(
             if entries is not None:
                 out, res_out = _decode_outputs(hidden, pairs)
                 slots = ctypes.byref(layer_slots, slot_offset)
-                slot_offset += len(layers) * ctypes.sizeof(ctypes.c_void_p)
                 op = codec_chain_op if encoded is not None else chain
                 extra: tuple[object, ...] = (
                     (batch, encoded) if encoded is not None else chain_args
                 )
-                if batch > 8:
+                if not verify and batch > 8:
                     projections = None
                 if projections is not None:
                     op = projection_chain_op
                     extra = (batch, encoded, expert_layout, projections)
+                if first_slots is not None:
+                    op = verify_chain_op
+                    extra = (
+                        batch,
+                        encoded,
+                        expert_layout,
+                        projections,
+                        ctypes.byref(first_slots, slot_offset),
+                    )
+                slot_offset += len(layers) * ctypes.sizeof(ctypes.c_void_p)
                 assert op is not None
                 done = op(
                     hidden.data_ptr(),
@@ -1126,6 +1235,9 @@ def decoder_layer_dispatch(
                 elif done:
                     hidden, residual = out, res_out
                 calls[key] = calls.get(key, 0) + done
+                if verify:
+                    paired = "rvv_gdn_decode_pair_slots"
+                    calls[paired] = calls.get(paired, 0) + done
                 if projections is not None:
                     key_projection = "rvv_gdn_projection_codec_chain_blocks"
                     calls[key_projection] = (
@@ -1137,7 +1249,15 @@ def decoder_layer_dispatch(
             for layer in layers[done:]:
                 if step is not None and entries is None:
                     result = full_block(
-                        layer, hidden, residual, positions, batch, scratch, step, pairs
+                        layer,
+                        hidden,
+                        residual,
+                        positions,
+                        batch,
+                        scratch,
+                        step,
+                        pairs,
+                        verify=verify,
                     )
                     if result is not None:
                         hidden, residual = result

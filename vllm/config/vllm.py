@@ -3143,7 +3143,7 @@ class VllmConfig:
         if self.is_mm_encoder_only:
             unsupported.append("multimodal encoder-only instances")
 
-        if self.speculative_config is not None:
+        if self.speculative_config is not None and not self._supports_rvv_mtp():
             unsupported.append("speculative decoding")
 
         if self.model_config is not None:
@@ -3176,6 +3176,33 @@ class VllmConfig:
             unsupported.append("multimodal tower and connector LoRA")
 
         return unsupported
+
+    def _supports_rvv_mtp(self) -> bool:
+        from vllm.utils.rvv_profile import is_rvv_mtp_speculation
+        from vllm.utils.rvv_qwen36 import QWEN36
+
+        spec = self.speculative_config
+        model = self.model_config
+        return (
+            spec is not None
+            and model is not None
+            and self.parallel_config.worker_cls == QWEN36.worker_cls
+            and self.parallel_config.world_size_across_dp == 1
+            and QWEN36.matches(model)
+            and spec.model in (None, model.model, model.model_weights)
+            and spec.rejection_sample_method == "standard"
+            and not spec.uses_dynamic_speculative_decoding()
+            and self.lora_config is None
+            and self.kv_transfer_config is None
+            and self.watermark_config is None
+            and not self.cache_config.enable_prefix_caching
+            and self.cache_config.mamba_cache_mode == "none"
+            and is_rvv_mtp_speculation(
+                speculative_method=spec.method,
+                num_speculative_tokens=spec.num_speculative_tokens,
+                async_scheduling=bool(self.scheduler_config.async_scheduling),
+            )
+        )
 
     def _resolve_extensible_kv_cache(self) -> None:
         """Settle `enable_extensible_kv_cache`: on where supported if unset, an

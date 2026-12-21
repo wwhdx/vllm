@@ -3,7 +3,7 @@
 
 import ctypes
 import platform
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -55,10 +55,14 @@ def greedy_lm_head_dispatch(library, runner, calls):
 
     from vllm.v1.worker.cpu.standalone_model_runner import StandaloneCPUModelRunner
 
+    speculative = runner.vllm_config.speculative_config
+    if speculative is not None and (
+        speculative.method != "mtp" or speculative.num_speculative_tokens != 1
+    ):
+        return nullcontext()
     if (
         not isinstance(runner, StandaloneCPUModelRunner)
         or runner.parallel_config.world_size_across_dp != 1
-        or runner.vllm_config.speculative_config is not None
         or runner.vllm_config.lora_config is not None
         or library.rvv_bf16_tile() != 16
     ):
@@ -84,7 +88,17 @@ def greedy_lm_head_dispatch(library, runner, calls):
     ):
         return nullcontext()
 
-    max_rows = min(8, runner.scheduler_config.max_num_seqs)
+    num_spec = runner.vllm_config.num_speculative_tokens
+    verify_select = (
+        getattr(library, "rvv_lm_head_greedy_verify_bf16", None) if num_spec else None
+    )
+    if verify_select is not None:
+        verify_select.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_long] * 3
+        verify_select.restype = ctypes.c_int
+    max_rows = min(
+        8 if num_spec == 0 else 16,
+        runner.scheduler_config.max_num_seqs * (1 + num_spec),
+    )
     page_size = _codec_huge_page_size()
 
     def prepare_layout(encode, project, size):
@@ -142,14 +156,72 @@ def greedy_lm_head_dispatch(library, runner, calls):
             width,
         )
 
+    def project_rows(
+        values: torch.Tensor, *, verification_width: int = 0
+    ) -> torch.Tensor | None:
+        rows = values.shape[0]
+        if (
+            not 1 <= rows <= max_rows
+            or values.dtype != torch.bfloat16
+            or values.device.type != "cpu"
+            or not values.is_contiguous()
+        ):
+            return None
+        values = values.contiguous()
+        winners = torch.empty((rows, 1), dtype=torch.int64)
+        status = 0
+        if compact is not None and rows == 1:
+            status = project(compact, values, winners, rows)
+            if status == 1:
+                key = "rvv_lm_head_greedy6_batch_1"
+            elif status == -2:
+                key = "rvv_lm_head_greedy6_outlier_batches"
+            else:
+                key = "rvv_lm_head_greedy6_fallback_batches"
+            calls[key] = calls.get(key, 0) + 1
+        if status != 1 and byte_layout is not None:
+            if verify_select is not None and (rows > 8 or verification_width == 1):
+                _, packed, bounds = byte_layout
+                status = verify_select(
+                    values.data_ptr(),
+                    weight.data_ptr(),
+                    packed.data_ptr(),
+                    bounds.data_ptr(),
+                    upper.data_ptr(),
+                    winners.data_ptr(),
+                    n,
+                    rows,
+                    verification_width == 1,
+                )
+                if status == 1:
+                    key = "rvv_lm_head_greedy_verify_batches"
+                    calls[key] = calls.get(key, 0) + 1
+            elif rows <= 8:
+                status = project(byte_layout, values, winners, rows)
+            else:
+                status = 1
+                for start in range(0, rows, 8):
+                    end = min(start + 8, rows)
+                    chunk = values[start:end]
+                    chunk_winners = winners[start:end]
+                    if project(byte_layout, chunk, chunk_winners, end - start) != 1:
+                        status = 0
+                        break
+        if status != 1:
+            key = "rvv_lm_head_greedy_fallback_batches"
+            calls[key] = calls.get(key, 0) + 1
+            return None
+        return winners.view(-1)
+
     def sample(hidden, batch, grammar):
-        width = batch.num_reqs
         sampler = runner.sampler
+        width = batch.num_reqs
+        num_logit_rows = batch.logits_indices.numel()
         if (
             grammar is not None
             or batch.has_prefill
-            or not 1 <= width <= max_rows
-            or batch.num_tokens != width
+            or width < 1
+            or not 1 <= num_logit_rows <= max_rows
             or hidden.dtype != torch.bfloat16
             or type(sampler) is not CPUSampler
             or sampler.compute_nans
@@ -171,29 +243,60 @@ def greedy_lm_head_dispatch(library, runner, calls):
             return baseline(hidden, batch, grammar)
 
         values = hidden[batch.logits_indices].contiguous()
-        winners = torch.empty((width, 1), dtype=torch.int64)
-        status = 0
-        if compact is not None and width == 1:
-            status = project(compact, values, winners, width)
-            if status == 1:
-                key = f"rvv_lm_head_greedy6_batch_{width}"
-            elif status == -2:
-                key = "rvv_lm_head_greedy6_outlier_batches"
-            else:
-                key = "rvv_lm_head_greedy6_fallback_batches"
-            calls[key] = calls.get(key, 0) + 1
-        if status != 1 and byte_layout is not None:
-            status = project(byte_layout, values, winners, width)
-        if status != 1:
-            key = "rvv_lm_head_greedy_fallback_batches"
-            calls[key] = calls.get(key, 0) + 1
+        winners = project_rows(
+            values, verification_width=width if batch.num_draft_tokens else 0
+        )
+        if winners is None:
             return baseline(hidden, batch, grammar)
 
         key = f"rvv_lm_head_greedy_batch_{width}"
         calls[key] = calls.get(key, 0) + 1
-        num_sampled = batch.seq_lens.new_ones(width)
-        num_rejected = batch.seq_lens.new_zeros(width)
-        output = SamplerOutput(winners, None, None, num_sampled, num_rejected)
+        if batch.num_draft_tokens <= 0:
+            num_sampled = batch.seq_lens.new_ones(width)
+            num_rejected = batch.seq_lens.new_zeros(width)
+            output = SamplerOutput(
+                winners.view(width, 1), None, None, num_sampled, num_rejected
+            )
+            return output, num_sampled, num_rejected
+
+        # Greedy target verification for up to 16 scoring rows.
+        cu = batch.cu_num_logits_np
+        max_width = max(1, int((cu[1:] - cu[:-1]).max(initial=1)))
+        sampled = torch.zeros(
+            (width, max_width), dtype=torch.int64, device=hidden.device
+        )
+        num_sampled = torch.zeros(width, dtype=torch.int32, device=hidden.device)
+        num_rejected = torch.zeros(width, dtype=torch.int32, device=hidden.device)
+        winners_np = winners.detach().cpu().numpy()
+        input_ids_np = batch.input_ids.detach().cpu().numpy()
+        logits_indices_np = batch.logits_indices.detach().cpu().numpy()
+        for row in range(width):
+            count = int(cu[row + 1] - cu[row])
+            if count <= 0:
+                continue
+            offset = int(cu[row])
+            target0 = int(winners_np[offset])
+            sampled[row, 0] = target0
+            if count == 1:
+                num_sampled[row] = 1
+                continue
+            draft_pos = int(logits_indices_np[offset + 1])
+            draft_token = int(input_ids_np[draft_pos])
+            if count == 2 and target0 == draft_token:
+                sampled[row, 1] = int(winners_np[offset + 1])
+                num_sampled[row] = 2
+            else:
+                num_sampled[row] = 1
+                num_rejected[row] = count - 1
+        output = SamplerOutput(sampled, None, None, num_sampled, num_rejected)
         return output, num_sampled, num_rejected
 
-    return patch.object(runner, "sample", sample)
+    @contextmanager
+    def install():
+        with (
+            patch.object(runner, "greedy_lm_head_project", project_rows, create=True),
+            patch.object(runner, "sample", sample),
+        ):
+            yield
+
+    return install()

@@ -175,6 +175,47 @@ int rvv_full_attention_input_codec_bf16(
       kv_heads, width, rotary, cache_rows, axis_stride, fp_q, fp_k, q_epsilon,
       k_epsilon, encoded);
 }
+
+int rvv_full_attention_pair_input_bf16(
+    const __bf16* input, const __bf16* wqkv, const void* q_norm,
+    const void* k_norm, const int64_t* positions, const __bf16* cache,
+    __bf16* dst, long hidden, long q_heads, long kv_heads, long width,
+    long rotary, long cache_rows, long axis_stride, long fp_q, long fp_k,
+    long token_stride, float q_epsilon, float k_epsilon,
+    const rvv_codec_matrix* encoded) {
+  if (__riscv_vsetvlmax_e16m2() != 16) return 0;
+  for (long row = 0; row < 2; ++row) {
+    const int64_t* pos = positions + row * token_stride;
+    if (*pos < 0 || *pos >= cache_rows || pos[axis_stride] != *pos ||
+        pos[2 * axis_stride] != *pos) {
+      return 0;
+    }
+  }
+
+  const long dim = 2 * (q_heads + kv_heads) * width;
+  __bf16 qkv[2 * dim];
+#pragma omp parallel
+  {
+#pragma omp for schedule(static)
+    for (long col = 0; col < dim; ++col) {
+      const PackedRow row = encoded != NULL ? rvv_codec_row(encoded, col, hidden)
+                                             : (PackedRow){0};
+      const __bf16* raw = encoded == NULL ? wqkv + col * hidden : NULL;
+      gemv_dot_bf16_decode_pair(input, raw, row, hidden, qkv + col,
+                               qkv + dim + col);
+    }
+#pragma omp for collapse(2) schedule(static) nowait
+    for (long row = 0; row < 2; ++row) {
+      for (long head = 0; head < q_heads + 2 * kv_heads; ++head) {
+        const __bf16* cs = cache + positions[row * token_stride] * rotary;
+        prepare_attention_head(qkv + row * dim, dst + row * dim, q_norm,
+                               k_norm, cs, head, q_heads, kv_heads, width,
+                               rotary, 16, fp_q, fp_k, q_epsilon, k_epsilon);
+      }
+    }
+  }
+  return 1;
+}
 #endif
 
 int rvv_full_attention_batch_input_bf16(
@@ -259,6 +300,31 @@ void rvv_full_attention_output_codec_bf16(
     const __bf16* sigmoid, __bf16* output, long k, long n,
     const rvv_codec_matrix* encoded) {
   full_attention_output_bf16(attn, gate, weight, sigmoid, output, k, n, encoded);
+}
+
+void rvv_full_attention_pair_output_bf16(
+    const __bf16* attn, const __bf16* gate, const __bf16* weight,
+    const __bf16* sigmoid, __bf16* output, long k, long n, long gate_stride,
+    const rvv_codec_matrix* encoded) {
+  __bf16 gated[2 * k];
+#pragma omp parallel
+  {
+#pragma omp for collapse(2) schedule(static)
+    for (long row = 0; row < 2; ++row) {
+      for (long col = 0; col < k; ++col) {
+        const __bf16 g = sigmoid[bf16_bits(gate[row * gate_stride + col])];
+        gated[row * k + col] = (__bf16)((float)attn[row * k + col] * (float)g);
+      }
+    }
+#pragma omp for schedule(static) nowait
+    for (long col = 0; col < n; ++col) {
+      const PackedRow row = encoded != NULL ? rvv_codec_row(encoded, col, k)
+                                             : (PackedRow){0};
+      const __bf16* raw = encoded == NULL ? weight + col * k : NULL;
+      gemv_dot_bf16_decode_pair(gated, raw, row, k, output + col,
+                               output + n + col);
+    }
+  }
 }
 #endif
 
@@ -370,12 +436,12 @@ typedef struct {
   float eps_input, eps_post, eps_q, eps_k;
 } full_decode_plan;
 
-int rvv_full_decode_begin_bf16(
+static int full_decode_begin(
     const full_decode_plan* p, const __bf16* x, const __bf16* residual,
     const int64_t* positions, const __bf16* cache, __bf16* rows,
     __bf16* skip, long batch, long cache_rows, long axis_stride,
-    long token_stride) {
-  if (batch < 1 || batch > 8 || !residual) return 0;
+    long token_stride, bool verify) {
+  if (batch < 1 || batch > (verify ? 16 : 8) || !residual) return 0;
   __bf16 normed[batch * 2048];
   rvv_gemma_rms_norm_bf16(x, residual, p->input_norm, normed, skip,
                           batch, 2048, p->eps_input, p->fp_input);
@@ -385,20 +451,30 @@ int rvv_full_decode_begin_bf16(
         16, 2, 256, 64, cache_rows, axis_stride, p->fp_q, p->fp_k,
         p->eps_q, p->eps_k, p->qkv_codec);
   }
+  if (verify && batch == 2) {
+    return rvv_full_attention_pair_input_bf16(
+        normed, p->qkv, p->q_norm, p->k_norm, positions, cache, rows, 2048,
+        16, 2, 256, 64, cache_rows, axis_stride, p->fp_q, p->fp_k,
+        token_stride, p->eps_q, p->eps_k, p->qkv_codec);
+  }
   return rvv_full_attention_batch_input_bf16(
       normed, p->qkv, p->q_norm, p->k_norm, positions, cache, rows, 2048,
       16, 2, 256, 64, cache_rows, axis_stride, p->fp_q, p->fp_k,
       batch, token_stride, p->eps_q, p->eps_k);
 }
 
-int rvv_full_decode_end_bf16(
+static int full_decode_end(
     const full_decode_plan* p, const __bf16* attn, const __bf16* rows,
     const __bf16* skip, __bf16* out, __bf16* residual_out,
-    const void* const* tables, rvv_topk_fn route, long batch) {
-  if (batch < 1 || batch > 8) return -1;
+    const void* const* tables, rvv_topk_fn route, long batch, bool verify) {
+  if (batch < 1 || batch > (verify ? 16 : 8)) return -1;
   __bf16 projected[batch * 2048], normed[batch * 2048];
   const __bf16* gate = rows + 5120;
-  if (batch == 1) {
+  const bool pair_gemv = verify && batch == 2;
+  if (pair_gemv) {
+    rvv_full_attention_pair_output_bf16(attn, gate, p->out, tables[2],
+                                        projected, 4096, 2048, 9216, p->out_codec);
+  } else if (batch == 1) {
     full_attention_output_bf16(attn, gate, p->out, tables[2], projected,
                                4096, 2048, p->out_codec);
   } else {
@@ -408,8 +484,15 @@ int rvv_full_decode_end_bf16(
   rvv_gemma_rms_norm_bf16(projected, skip, p->post_norm, normed, residual_out,
                           batch, 2048, p->eps_post, p->fp_post);
   const void* const* w = p->moe;
-  int ok = batch == 1
-      ? rvv_moe_layer_codec_bf16(
+  int ok;
+#if defined(RVV_TARGET_EVB2)
+  if (pair_gemv) {
+    ok = rvv_moe_pair_layer_bf16(
+        normed, w[0], w[1], w[2], w[3], w[4], w[5], tables[1], tables[2],
+        out, route, p->fp_router, &p->experts->compact.packed.codec);
+  } else
+#endif
+  ok = batch == 1 ? rvv_moe_layer_codec_bf16(
             normed, w[0], w[1], w[2], w[3], w[4], w[5], tables[1], tables[2],
             out, route, 2048, 512, 256, 8, p->fp_router, &p->experts->compact.packed.codec)
       : rvv_moe_batch_layer_tile_codec_bf16(
@@ -419,4 +502,40 @@ int rvv_full_decode_end_bf16(
   if (!ok) memcpy(out, normed, sizeof(normed));
   return ok;
 }
+
+int rvv_full_decode_begin_bf16(
+    const full_decode_plan* p, const __bf16* x, const __bf16* residual,
+    const int64_t* positions, const __bf16* cache, __bf16* rows,
+    __bf16* skip, long batch, long cache_rows, long axis_stride,
+    long token_stride) {
+  return full_decode_begin(p, x, residual, positions, cache, rows, skip, batch,
+                           cache_rows, axis_stride, token_stride, false);
+}
+
+int rvv_full_decode_end_bf16(
+    const full_decode_plan* p, const __bf16* attn, const __bf16* rows,
+    const __bf16* skip, __bf16* out, __bf16* residual_out,
+    const void* const* tables, rvv_topk_fn route, long batch) {
+  return full_decode_end(p, attn, rows, skip, out, residual_out, tables, route,
+                         batch, false);
+}
+
+#if defined(RVV_TARGET_EVB2)
+int rvv_full_verify_begin_bf16(
+    const full_decode_plan* p, const __bf16* x, const __bf16* residual,
+    const int64_t* positions, const __bf16* cache, __bf16* rows,
+    __bf16* skip, long batch, long cache_rows, long axis_stride,
+    long token_stride) {
+  return full_decode_begin(p, x, residual, positions, cache, rows, skip, batch,
+                           cache_rows, axis_stride, token_stride, true);
+}
+
+int rvv_full_verify_end_bf16(
+    const full_decode_plan* p, const __bf16* attn, const __bf16* rows,
+    const __bf16* skip, __bf16* out, __bf16* residual_out,
+    const void* const* tables, rvv_topk_fn route, long batch) {
+  return full_decode_end(p, attn, rows, skip, out, residual_out, tables, route,
+                         batch, true);
+}
+#endif
 #endif

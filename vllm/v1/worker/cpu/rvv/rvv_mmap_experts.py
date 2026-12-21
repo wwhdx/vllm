@@ -12,6 +12,23 @@ import regex as re
 import torch
 
 _EXPERT_LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$")
+_DRAFT_SEGMENTS = frozenset({"mtp", "draft", "draft_model", "eagle", "eagle_head"})
+
+
+def _expert_layer_index(layer_name: str) -> int | None:
+    """Return the target decoder layer index for an expert module name.
+
+    MTP draft models reuse ``layers.0`` under ``mtp.layers.0`` (or a draft
+    model prefix).  Those weights belong to a different checkpoint namespace
+    and must never be mapped onto the target's layer 0.
+    """
+    segments = layer_name.split(".")
+    if _DRAFT_SEGMENTS.intersection(segments):
+        return None
+    match = _EXPERT_LAYER.search(layer_name)
+    return int(match[1]) if match is not None else None
+
+
 _PARAMETERS = {
     "gate_up_proj": ("w13_weight", (256, 1024, 2048)),
     "down_proj": ("w2_weight", (256, 2048, 512)),
@@ -77,9 +94,9 @@ def mmap_expert_weights(config, calls: dict[str, int]):
     retained = {}
 
     def load(layer, weights):
-        location = _EXPERT_LAYER.search(layer.layer_name)
+        index = _expert_layer_index(getattr(layer, "layer_name", ""))
         if (
-            location is None
+            index is None
             or layer.is_fused_checkpoint_transposed
             or layer.shared_expert_online_loader is not None
             or layer.moe_config.num_logical_experts != 256
@@ -87,7 +104,6 @@ def mmap_expert_weights(config, calls: dict[str, int]):
         ):
             yield from regular_load(layer, weights)
             return
-        index = int(location[1])
         for name, tensor in weights:
             checkpoint = name.removesuffix(".weight")
             region = ranges.get((index, checkpoint))

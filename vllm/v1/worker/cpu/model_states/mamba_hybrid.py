@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import torch
@@ -24,6 +25,9 @@ from vllm.v1.worker.cpu.block_table import CPUBlockTables
 from vllm.v1.worker.cpu.encoder_cache import EncoderCache
 from vllm.v1.worker.cpu.input_batch import InputBatch
 from vllm.v1.worker.cpu.model_states.default import DefaultModelState
+from vllm.v1.worker.cpu.model_states.interface import (
+    ModelSpecificAttnMetadata,
+)
 from vllm.v1.worker.mamba_utils import (
     get_mamba_group_ids,
     get_mamba_groups,
@@ -41,6 +45,36 @@ def _get_mamba_spec(kv_cache_group: KVCacheGroupSpec, layer_name: str) -> MambaS
     return spec
 
 
+class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
+    """Per-step speculative metadata consumed by the GDN metadata builder."""
+
+    def __init__(
+        self,
+        *,
+        num_decode_draft_tokens: torch.Tensor,
+        is_prefilling: torch.Tensor,
+    ) -> None:
+        self.num_decode_draft_tokens = num_decode_draft_tokens
+        self.is_prefilling = is_prefilling
+
+    def get_extra_common_attn_kwargs(
+        self, kv_cache_group_id: int, num_reqs: int
+    ) -> dict[str, Any]:
+        return {"is_prefilling": self.is_prefilling[:num_reqs]}
+
+    def get_extra_attn_kwargs(
+        self, attn_metadata_builder: Any, num_reqs: int
+    ) -> dict[str, Any]:
+        if not getattr(attn_metadata_builder, "use_spec_decode", False):
+            return {}
+        drafts = self.num_decode_draft_tokens[:num_reqs]
+        return {
+            "num_accepted_tokens": torch.ones_like(drafts),
+            "num_decode_draft_tokens_cpu": drafts,
+            "spec_uses_fixed_slots": True,
+        }
+
+
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention and recurrent CPU models."""
 
@@ -55,12 +89,13 @@ class MambaHybridModelState(DefaultModelState):
         self.cache_config = vllm_config.cache_config
         self._align_mode = self.cache_config.mamba_cache_mode == "align"
         self.copy_state_batch: Callable[[list[MambaStateCopy]], bool] | None = None
+        self._block_tables: CPUBlockTables | None = None
+        self._mamba_group_ids: list[int] = []
+        self._mamba_spec: MambaSpec | None = None
         if self._align_mode:
             self._mamba_state_idx = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
-            self._mamba_group_ids: list[int] = []
-            self._mamba_spec: MambaSpec | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
@@ -91,10 +126,10 @@ class MambaHybridModelState(DefaultModelState):
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: CPUBlockTables
     ) -> None:
-        if not self._align_mode:
-            return
-        self._get_mamba_group_info(kv_cache_config)
-        if self._mamba_state_copy_funcs is None:
+        self._block_tables = block_tables
+        if self._align_mode or self.vllm_config.num_speculative_tokens:
+            self._get_mamba_group_info(kv_cache_config)
+        if self._align_mode and self._mamba_state_copy_funcs is None:
             mamba_groups = get_mamba_groups(kv_cache_config)
             mamba_types = {spec.mamba_type for spec in mamba_groups}
             copy_funcs = self.model.get_mamba_state_copy_funcs(mamba_types)
@@ -155,8 +190,6 @@ class MambaHybridModelState(DefaultModelState):
                             f"tensors, got {len(states)}"
                         )
                     for state, copy_func in zip(states, copy_funcs):
-                        # This runner rejects speculative decoding, so the
-                        # accepted-token offset is always zero (1 - 1).
                         copy_spec = copy_func(state, block_ids, src_col, 1)
                         copy = (
                             state[dst_block_id].data_ptr(),
@@ -170,3 +203,36 @@ class MambaHybridModelState(DefaultModelState):
         if batch_copy is not None and pending and not batch_copy(pending):
             for copy in pending:
                 ctypes.memmove(*copy)
+
+    def get_model_specific_attn_metadata(
+        self, input_batch: InputBatch
+    ) -> ModelSpecificAttnMetadata | None:
+        if not self.vllm_config.num_speculative_tokens:
+            return None
+        is_prefilling = input_batch.is_prefilling_np
+        if is_prefilling is None:
+            # Profiling has no scheduled requests or speculative rows.
+            return None
+        if input_batch.prefill_runs_as_decode_np is not None:
+            is_prefilling = is_prefilling & ~input_batch.prefill_runs_as_decode_np
+        drafts = input_batch.num_draft_tokens_per_req
+        num_decode_draft_tokens = np.full(input_batch.num_reqs, -1, dtype=np.int32)
+        if drafts is not None:
+            np.copyto(num_decode_draft_tokens, drafts, where=drafts > 0)
+        return MambaHybridAttnMetadata(
+            num_decode_draft_tokens=torch.from_numpy(num_decode_draft_tokens),
+            is_prefilling=torch.from_numpy(is_prefilling),
+        )
+
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_rejected: torch.Tensor,
+    ) -> None:
+        # Both GDN verification paths leave the state after the committed
+        # input in column one. Promote it to column zero on rejection.
+        assert self._block_tables is not None
+        rejected = idx_mapping.numpy()[num_rejected.numpy() > 0]
+        if rejected.size:
+            for group_id in self._mamba_group_ids:
+                self._block_tables.swap_first_two_blocks(group_id, rejected)

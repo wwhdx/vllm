@@ -983,6 +983,61 @@ static int project_shared_batch_parallel(
   }
   return ok;
 }
+
+#if defined(__riscv_zvbb)
+static int project_shared_pair(
+    const __bf16* x, const __bf16* router, const __bf16* w13,
+    const __bf16* w2, const __bf16* shared_gate, const __bf16* silu,
+    __bf16* gate, __bf16* shared_out, int32_t* ids, float* weights,
+    rvv_topk_fn route, long fp32_router) {
+  enum { k = moe_hidden, f = moe_intermediate, e = moe_experts };
+  __bf16 logits[2 * e], act[2 * f];
+  const PackedRow raw = {0};
+  const bool parallel =
+      route == atomic_load_explicit(&parallel_router, memory_order_relaxed);
+  int ok = 1;
+#pragma omp parallel reduction(&& : ok)
+  {
+#pragma omp for schedule(static) nowait
+    for (long col = 0; col < e; ++col) {
+      gemv_dot_bf16_decode_pair(x, router + col * k, raw, k,
+                               logits + col, logits + e + col);
+    }
+#pragma omp for schedule(static)
+    for (long col = 0; col < f; ++col) {
+      __bf16 g[2], u[2];
+      gemv_dot_bf16_decode_pair(x, w13 + col * k, raw, k, g, g + 1);
+      gemv_dot_bf16_decode_pair(x, w13 + (f + col) * k, raw, k, u, u + 1);
+      for (long row = 0; row < 2; ++row) {
+        act[row * f + col] = (__bf16)((float)silu[bf16_bits(g[row])] * (float)u[row]);
+      }
+    }
+#pragma omp master
+    {
+      gemv_dot_bf16_decode_pair(x, shared_gate, raw, k, gate, gate + 1);
+      if (!parallel) {
+        for (long row = 0; row < 2; ++row) {
+          ok &= route(logits + row * e, ids + row * moe_topk,
+                      weights + row * moe_topk, e, moe_topk, fp32_router) != 0;
+        }
+      }
+    }
+    if (parallel) {
+#pragma omp for schedule(static) nowait
+      for (long row = 0; row < 2; ++row) {
+        ok &= route(logits + row * e, ids + row * moe_topk,
+                    weights + row * moe_topk, e, moe_topk, fp32_router) != 0;
+      }
+    }
+#pragma omp for schedule(static) nowait
+    for (long col = 0; col < k; ++col) {
+      gemv_dot_bf16_decode_pair(act, w2 + col * f, raw, f,
+                               shared_out + col, shared_out + k + col);
+    }
+  }
+  return ok;
+}
+#endif
 #endif
 
 static int moe_batch_layer(
@@ -992,7 +1047,7 @@ static int moe_batch_layer(
     __bf16* output, rvv_topk_fn route, long batch, long fp32_router,
     const rvv_expert_codec* codec, const rvv_expert_packed_codec* matrices,
     const rvv_codec_matrix* packed_gate, const rvv_codec_matrix* packed_down,
-    rvv_pacc_moe_workspace* workspace) {
+    rvv_pacc_moe_workspace* workspace, bool pair_gemv) {
   if (batch < 2 || batch > RVV_SMALL_BATCH_LIMIT) return 0;
   enum { hidden = moe_hidden, intermediate = moe_intermediate,
          experts = moe_experts, topk = moe_topk };
@@ -1003,6 +1058,14 @@ static int moe_batch_layer(
   float weights[batch * topk];
   int ok = 1;
 
+#if defined(RVV_TARGET_EVB2) && defined(__riscv_zvbb)
+  if (pair_gemv) {
+    ok = project_shared_pair(x, router_weight, shared_w13, shared_w2, shared_gate,
+                             silu, gate, shared_out, ids, weights, route, fp32_router);
+  } else
+#else
+  (void)pair_gemv;
+#endif
 #if defined(RVV_TARGET_EVB2)
   // The registered router uses thread-local buffers. For 2 to 8 requests,
   // distribute those rows across the same team as the shared projections.
@@ -1108,7 +1171,7 @@ int rvv_moe_batch_layer_bf16(
     __bf16* output, rvv_topk_fn route, long batch, long fp32_router) {
   return moe_batch_layer(x, router_weight, w13, w2, shared_w13, shared_w2,
                          shared_gate, silu, sigmoid, output, route, batch,
-                         fp32_router, NULL, NULL, NULL, NULL, NULL);
+                         fp32_router, NULL, NULL, NULL, NULL, NULL, false);
 }
 
 #if defined(__riscv_zvbb)
@@ -1121,8 +1184,23 @@ int rvv_moe_batch_layer_codec_bf16(
   if (!codec_supported(codec, 2048, 512)) return 0;
   return moe_batch_layer(x, router_weight, w13, w2, shared_w13, shared_w2,
                          shared_gate, silu, sigmoid, output, route, batch,
-                         fp32_router, codec, NULL, NULL, NULL, NULL);
+                         fp32_router, codec, NULL, NULL, NULL, NULL, false);
 }
+
+#if defined(RVV_TARGET_EVB2)
+int rvv_moe_pair_layer_bf16(
+    const __bf16* x, const __bf16* router_weight, const __bf16* w13,
+    const __bf16* w2, const __bf16* shared_w13, const __bf16* shared_w2,
+    const __bf16* shared_gate, const __bf16* silu, const __bf16* sigmoid,
+    __bf16* output, rvv_topk_fn route, long fp32_router,
+    const rvv_expert_codec* codec) {
+  if (route == NULL || __riscv_vsetvlmax_e16m2() != 16 ||
+      (codec != NULL && !codec_supported(codec, 2048, 512))) return 0;
+  return moe_batch_layer(x, router_weight, w13, w2, shared_w13, shared_w2,
+                         shared_gate, silu, sigmoid, output, route, 2,
+                         fp32_router, codec, NULL, NULL, NULL, NULL, true);
+}
+#endif
 
 int rvv_moe_batch_layer_packed_codec_bf16(
     const __bf16* x, const __bf16* router_weight, const __bf16* w13,
@@ -1133,7 +1211,7 @@ int rvv_moe_batch_layer_packed_codec_bf16(
   if (!matrices || !codec_supported(&matrices->codec, 2048, 512)) return 0;
   return moe_batch_layer(x, router_weight, w13, w2, shared_w13, shared_w2,
                          shared_gate, silu, sigmoid, output, route, batch,
-                         fp32_router, &matrices->codec, matrices, NULL, NULL, NULL);
+                         fp32_router, &matrices->codec, matrices, NULL, NULL, NULL, false);
 }
 
 int rvv_moe_batch_layer_compact_codec_bf16(
@@ -1146,7 +1224,7 @@ int rvv_moe_batch_layer_compact_codec_bf16(
   return moe_batch_layer(x, router_weight, w13, w2, shared_w13, shared_w2,
                          shared_gate, silu, sigmoid, output, route, batch,
                          fp32_router, &matrices->packed.codec, &matrices->packed,
-                         &matrices->packed_gate, NULL, NULL);
+                         &matrices->packed_gate, NULL, NULL, false);
 }
 
 int rvv_moe_batch_layer_tile_codec_bf16(
@@ -1161,7 +1239,7 @@ int rvv_moe_batch_layer_tile_codec_bf16(
       x, router_weight, w13, w2, shared_w13, shared_w2, shared_gate, silu,
       sigmoid, output, route, batch, fp32_router, &matrices->compact.packed.codec,
       &matrices->compact.packed, &matrices->compact.packed_gate,
-      &matrices->packed_down, NULL);
+      &matrices->packed_down, NULL, false);
 }
 
 #if defined(RVV_TARGET_EVB2)
@@ -1183,7 +1261,7 @@ int rvv_moe_batch_layer_pacc_w13_bf16(
       x, router_weight, w13, w2, shared_w13, shared_w2, shared_gate, silu,
       sigmoid, output, route, batch, fp32_router, &matrices->compact.packed.codec,
       &matrices->compact.packed, &matrices->compact.packed_gate,
-      &matrices->packed_down, workspace);
+      &matrices->packed_down, workspace, false);
 }
 #endif
 #endif

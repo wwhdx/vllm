@@ -157,6 +157,14 @@ class CPUWorker(Worker):
         else:
             self.model_runner = CPUModelRunner(self.vllm_config, self.device)
 
+    def take_draft_token_ids(self):
+        get_draft = getattr(self.model_runner, "take_draft_token_ids", None)
+        return get_draft() if get_draft is not None else None
+
+    def get_draft_model(self):
+        get_draft = getattr(self.model_runner, "get_draft_model", None)
+        return get_draft() if get_draft is not None else None
+
     def sleep(self, level: int = 1) -> None:
         logger.warning("sleep mode is not supported on CPU, ignore it.")
         pass
@@ -261,19 +269,29 @@ class CPUWorker(Worker):
         # Only compile here for models without kv cache
         if len(self.model_runner.kv_caches) == 0 and self._should_warm_up_model():
             self.model_runner.warming_up_model()
-        # profile_run skips the scheduler-driven kernels, so without this
-        # their Triton JIT lands in the first request's TTFT.
+        # Profile runs skip scheduler-driven kernels. Warm the MTP draft
+        # and verifier in eager mode as well.
+        warmup_args = (self.model_runner, self.execute_model, self.sample_tokens)
         if self.vllm_config.kernel_config.enable_jit_warmup:
             if current_platform.uses_standalone_cpu_model_runner():
                 from vllm.v1.worker.cpu.warmup import warmup_kernels
+
+                warmup_kernels(
+                    *warmup_args,
+                    worker_take_draft_tokens=self.take_draft_token_ids,
+                )
             else:
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
 
-            warmup_kernels(
-                self.model_runner,
-                self.execute_model,
-                self.sample_tokens,
-            )
+                warmup_kernels(*warmup_args)
+        elif current_platform.uses_standalone_cpu_model_runner():
+            from vllm.v1.worker.cpu.warmup import run_mtp_warmup
+
+            if (
+                run_mtp_warmup(*warmup_args, self.take_draft_token_ids)
+                and self.model_runner.kv_block_zeroer is not None
+            ):
+                self.model_runner.kv_block_zeroer.zero_block_ids([0])
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(

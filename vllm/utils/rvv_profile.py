@@ -59,7 +59,40 @@ class RVVProfile:
         return self.has_bundled_libraries() and supports_rvv_hardware(self.library)
 
 
-def supports_rvv_execution(
-    *, world_size: int, speculative: bool, kv_transfer: bool, lora: bool
+def is_rvv_mtp_speculation(
+    *,
+    speculative_method: str | None,
+    num_speculative_tokens: int | None,
+    async_scheduling: bool = False,
+    speculative_model: str | None = None,
 ) -> bool:
-    return world_size == 1 and not (speculative or kv_transfer or lora)
+    """Whether the bounded first-stage CPU/RVV MTP route accepts a draft."""
+    return (
+        speculative_method == "mtp"
+        and num_speculative_tokens == 1
+        and not async_scheduling
+        and speculative_model is None
+    )
+
+
+def supports_rvv_execution(
+    *,
+    world_size: int,
+    speculative: bool,
+    kv_transfer: bool,
+    lora: bool,
+    speculative_method: str | None = None,
+    num_speculative_tokens: int | None = None,
+    async_scheduling: bool = False,
+    speculative_model: str | None = None,
+) -> bool:
+    if world_size != 1 or kv_transfer or lora:
+        return False
+    if not speculative:
+        return True
+    return is_rvv_mtp_speculation(
+        speculative_method=speculative_method,
+        num_speculative_tokens=num_speculative_tokens,
+        async_scheduling=async_scheduling,
+        speculative_model=speculative_model,
+    )

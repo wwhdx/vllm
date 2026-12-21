@@ -166,3 +166,14 @@ int rvv_gdn_decode_pair_slots_bf16(
     long time_stride, long state_slot_stride, long fp32_norm, long requests,
     float epsilon, const struct rvv_gdn_projection_codec* projections,
     const int32_t* first_slots);
+
+int rvv_gdn_decode_pairs_layout_bf16(
+    const __bf16* x, const __bf16* qkvz_weight, const __bf16* ba_weight,
+    const __bf16* conv_weight, const float* a_log, const __bf16* dt_bias,
+    const void* norm_weight, const __bf16* out_weight, const float* silu,
+    __bf16* conv_cache, float* state_cache, const int32_t* slots,
+    __bf16* output, long hidden, long heads, long value_heads, long width,
+    long slot_count, long conv_slot_stride, long channel_stride,
+    long time_stride, long state_slot_stride, long fp32_norm, long requests,
+    float epsilon, const struct rvv_gdn_projection_codec* projections,
+    const int32_t* first_slots, bool request_major);

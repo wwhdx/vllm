@@ -530,17 +530,47 @@ def _spec_forward(
     dim = mixed_qkv_spec.size(-1)
     bias = layer.conv1d.bias
     silu = layer.activation == "silu"
+    fixed_slots = attn_metadata_i.spec_uses_fixed_slots
 
     # The native kernel appends the new tokens at the end of the buffer, which
     # is where the next step expects them only when every row is full-length.
     can_use_native_conv = (
-        (is_amx or is_arm_bf16())
+        not fixed_slots
+        and (is_amx or is_arm_bf16())
         and width == 4
         and num_spec_decodes > 0
         and bool(torch.all(seq_lens == seq_lens[0]).item())
         and int(seq_lens[0].item()) == state_len - (width - 2)
     )
-    if can_use_native_conv:
+    if fixed_slots:
+        # RVV MTP keeps committed history in the first three taps of slot
+        # zero. Produce the rollback history in slot one, then advance slot
+        # zero through the draft token. This matches the fused pair kernel.
+        assert bool((seq_lens == 2).all())
+        history = conv_buf[:, :, : width - 1]
+        active = spec_state_indices[:, 0].long()
+        rollback = spec_state_indices[:, 1].long()
+        weight = _unpacked_conv_weight(layer)
+        history.index_copy_(0, rollback, history.index_select(0, active))
+        first = causal_conv1d_update_cpu(
+            x=mixed_qkv_spec[::2],
+            conv_state=history,
+            weight=weight,
+            bias=bias,
+            activation=layer.activation,
+            conv_state_indices=rollback.int(),
+        )
+        history.index_copy_(0, active, history.index_select(0, rollback))
+        second = causal_conv1d_update_cpu(
+            x=mixed_qkv_spec[1::2],
+            conv_state=history,
+            weight=weight,
+            bias=bias,
+            activation=layer.activation,
+            conv_state_indices=active.int(),
+        )
+        conv_out = torch.stack((first, second), dim=1).flatten(0, 1)
+    elif can_use_native_conv:
         q_i = int(seq_lens[0].item())
         conv_out = _causal_conv1d_update_cpu(
             x=mixed_qkv_spec.view(num_spec_decodes, q_i, dim),
@@ -588,6 +618,11 @@ def _spec_forward(
     value = value.squeeze(0)
     spec_idx = spec_state_indices[:num_spec_decodes].to(torch.int32).contiguous()
     num_acc = num_accepted[:num_spec_decodes].to(torch.int32).contiguous()
+    if fixed_slots:
+        # The recurrent kernel reads from num_acc - 1 and writes states in
+        # token order. Map those writes to rollback, active and read active.
+        spec_idx = spec_idx.flip((1,))
+        num_acc = torch.full_like(num_acc, 2)
     cu = spec_qsl[: num_spec_decodes + 1].to(torch.int32).contiguous()
     out_spec = ops.fused_sigmoid_gating_delta_rule_update_spec_cpu(
         A_log=layer.A_log,
@@ -714,7 +749,7 @@ def _spec_aware_nonspec(
                 x=prefill_mixed_qkv.transpose(0, 1),
                 weight=conv_weights,
                 bias=layer.conv1d.bias,
-                conv_states=conv_buf,
+                conv_states=conv_buf[:, :, : width - 1],
                 query_start_loc=prefill_query_start_loc,
                 cache_indices=prefill_state_indices,
                 has_initial_state=prefill_has_initial_state,
@@ -789,7 +824,7 @@ def _spec_aware_nonspec_subset(
             x=mixed_qkv.transpose(0, 1),
             weight=conv_weights,
             bias=layer.conv1d.bias,
-            conv_states=conv_buf,
+            conv_states=conv_buf[:, :, : width - 1],
             query_start_loc=prefill_qsl,
             cache_indices=prefill_state_indices,
             has_initial_state=has_initial_state,

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import numpy as np
 import torch
 
 from vllm import _cpu_ops as ops
@@ -91,6 +92,11 @@ class CPUBlockTables:
                 )
             self.block_tables_np[i][req_index, start:end] = block_ids
             self.num_blocks_np[i, req_index] = end
+
+    def swap_first_two_blocks(self, group_id: int, req_indices: np.ndarray) -> None:
+        table = self.block_tables_np[group_id]
+        table[req_indices, :2] = table[req_indices, 1::-1]
+        self._gathered_rows = None
 
     def gather_block_tables(
         self,

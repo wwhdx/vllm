@@ -14,12 +14,14 @@ class CPURequestState:
         max_num_batched_tokens: int,
         vocab_size: int,
         device: torch.device,
+        num_speculative_tokens: int = 0,
     ):
         self.max_num_reqs = max_num_reqs
         self.max_model_len = max_model_len
         self.max_num_batched_tokens = max_num_batched_tokens
         self.vocab_size = vocab_size
         self.device = device
+        self.num_speculative_tokens = num_speculative_tokens
 
         self.req_id_to_index: dict[str, int] = {}
         self.index_to_req_id: dict[int, str] = {}
@@ -65,6 +67,13 @@ class CPURequestState:
         self.last_sampled_tokens = torch.zeros(
             self.max_num_reqs, 1, dtype=torch.int64, device=device
         )
+        # Scheduled draft tokens for the current step, indexed by req slot.
+        self.draft_tokens = torch.zeros(
+            max_num_reqs,
+            num_speculative_tokens,
+            dtype=torch.int64,
+            device=device,
+        )
         # Max total seq length (prompt_len + max_tokens).
         self.max_seq_len = np.zeros(self.max_num_reqs, dtype=np.int32)
         self.next_prefill_tokens = torch.zeros(
@@ -104,6 +113,8 @@ class CPURequestState:
         )
         self.num_computed_prefill_tokens[req_idx] = num_computed_tokens
         self.num_computed_tokens_np[req_idx] = num_computed_tokens
+        if self.num_speculative_tokens:
+            self.draft_tokens[req_idx].zero_()
 
     def remove_request(self, req_id: str) -> int | None:
         """Return the freed slot index, or None if the request was not found."""

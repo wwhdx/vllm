@@ -48,6 +48,14 @@ int rvv_moe_batch_layer_bf16(const __bf16* x, const __bf16* router_weight,
                              rvv_topk_fn route, long batch, long fp32_router);
 
 #if defined(__riscv_zvbb)
+int rvv_moe_pair_layer_bf16(const __bf16* x, const __bf16* router_weight,
+                            const __bf16* w13, const __bf16* w2,
+                            const __bf16* shared_w13, const __bf16* shared_w2,
+                            const __bf16* shared_gate, const __bf16* silu,
+                            const __bf16* sigmoid, __bf16* output,
+                            rvv_topk_fn route, long fp32_router,
+                            const rvv_expert_codec* codec);
+
 int rvv_moe_layer_codec_bf16(const __bf16* x, const __bf16* router_weight,
                              const __bf16* w13, const __bf16* w2,
                              const __bf16* shared_w13, const __bf16* shared_w2,
