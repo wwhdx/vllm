@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock, local
+from typing import Literal
 
 import torch
 
@@ -18,12 +19,18 @@ from .rvv_memory import huge_page_size, private_buffer
 
 logger = init_logger(__name__)
 
+_ProjectionLayout = Literal["standard", "paired", "shared"]
+
 
 @dataclass(frozen=True)
 class PACCProjectionWeight:
     tensor: torch.Tensor
     router_bounds: int | None = None
-    shared_paired: torch.Tensor | None = None
+    layout: _ProjectionLayout = "standard"
+
+    @property
+    def shared_paired(self) -> torch.Tensor | None:
+        return self.tensor if self.layout == "shared" else None
 
 
 class PACCLinearBackend:
@@ -221,7 +228,18 @@ class PACCLinearBackend:
             return None
         contiguous = weight.contiguous()
         packed = private_buffer(n * k, weight.dtype, self.page_size).view(n, k)
-        if self.pack_paired is not None and (n, k) in self.paired_projections:
+        # Select the layout once. Shared weights use the same paired format
+        # with fresh input and with an input already packed by the router.
+        shape = (n, k)
+        shared = (
+            self.gemm_shared_paired is not None
+            and shape in self.shared_expert_projections
+        )
+        layout: _ProjectionLayout = "standard"
+        if self.pack_paired is not None and (
+            shared or shape in self.paired_projections
+        ):
+            layout = "shared" if shared else "paired"
             status = self.pack_paired(contiguous.data_ptr(), packed.data_ptr(), k, n)
             if status:
                 raise RuntimeError(f"PACC paired BF16 packing failed ({status})")
@@ -229,29 +247,14 @@ class PACCLinearBackend:
             self.library.rvv_pacc_pack_bf16(
                 contiguous.data_ptr(), packed.data_ptr(), k, n
             )
-        shared_paired = None
-        packed_bytes = packed.nbytes
-        if (
-            self.gemm_shared_paired is not None
-            and (n, k) in self.shared_expert_projections
-        ):
-            shared_paired = private_buffer(n * k, weight.dtype, self.page_size).view(
-                n, k
-            )
-            status = self.pack_paired(
-                contiguous.data_ptr(), shared_paired.data_ptr(), k, n
-            )
-            if status:
-                raise RuntimeError(f"PACC shared BF16 packing failed ({status})")
-            packed_bytes += shared_paired.nbytes
         key = "pacc_bf16_weight_bytes"
-        self.calls[key] = self.calls.get(key, 0) + packed_bytes
+        self.calls[key] = self.calls.get(key, 0) + packed.nbytes
         bounds = (
             self.router_bounds(contiguous.data_ptr())
-            if (n, k) == self.router_projection
+            if shape == self.router_projection and self.router_bounds is not None
             else None
         )
-        return PACCProjectionWeight(packed, bounds, shared_paired)
+        return PACCProjectionWeight(packed, bounds, layout)
 
     def supports_rows(self, rows: int, n: int, k: int) -> bool:
         if (n, k) == self.router_projection:
@@ -300,7 +303,7 @@ class PACCLinearBackend:
         with self.lock:
             token = (
                 self.shared_input_token(x)
-                if weight.router_bounds is not None or weight.shared_paired is not None
+                if weight.router_bounds is not None or weight.layout == "shared"
                 else None
             )
             reuse_input = token is not None and self._packed_shared_input is token
@@ -313,6 +316,8 @@ class PACCLinearBackend:
                 packed.data_ptr(),
             )
             if weight.router_bounds is not None:
+                if self.router_gemm is None:
+                    return False
                 status = self.router_gemm(*args, m, weight.router_bounds)
                 if status:
                     return False
@@ -320,40 +325,25 @@ class PACCLinearBackend:
                 key = "pacc_bf16_router"
                 self.calls[key] = self.calls.get(key, 0) + 1
                 return True
-            paired_shared = False
-            if (
-                self.gemm_shared_paired is not None
-                and weight.shared_paired is not None
-                and m >= 512
-                and ((n, k) == (2048, 512) or reuse_input)
-            ):
-                status = self.gemm_shared_paired(
-                    self.devices,
-                    x.data_ptr(),
-                    weight.shared_paired.data_ptr(),
-                    out.data_ptr(),
-                    packed.data_ptr(),
-                    m,
-                    k,
-                    n,
-                    reuse_input,
-                )
-                paired_shared = status == 0
-                if paired_shared:
-                    key = "pacc_shared_expert_paired"
+            if weight.layout == "shared":
+                # A rejected submission must fall back to the caller's CPU
+                # copy. The standard GEMM cannot read the paired layout.
+                if self.gemm_shared_paired is None or self.gemm_shared_paired(
+                    *args, m, k, n, reuse_input
+                ):
+                    return False
+                key = "pacc_shared_expert_paired"
+                self.calls[key] = self.calls.get(key, 0) + 1
+                if reuse_input:
+                    key = "pacc_shared_expert_input_reuse"
                     self.calls[key] = self.calls.get(key, 0) + 1
-                    if reuse_input:
-                        key = "pacc_shared_expert_input_reuse"
-                        self.calls[key] = self.calls.get(key, 0) + 1
-            if (
-                not paired_shared
-                and self.gemm_paired is not None
-                and (n, k) in self.paired_projections
-            ):
+            elif weight.layout == "paired":
+                if self.gemm_paired is None:
+                    return False
                 status = self.gemm_paired(*args, m, k, n)
                 if status:
                     raise RuntimeError(f"PACC paired BF16 projection failed ({status})")
-            elif not paired_shared:
+            else:
                 fp32_elements = m * n
                 if self.fp32 is None or self.fp32.numel() < fp32_elements:
                     self.fp32 = private_buffer(
@@ -473,8 +463,8 @@ class PACCLinearBackend:
                     if grouped_output
                     else self.moe_experts_callback
                 )
-                callbacks = (callback,)
-                bounds_args = ()
+                callbacks: tuple[ctypes.c_void_p | None, ...] = (callback,)
+                bounds_args: tuple[int, ...] = ()
                 if w13_bounds is not None:
                     callbacks += (self.moe_exact_w13_callback,)
                     bounds_args = (w13_bounds,)

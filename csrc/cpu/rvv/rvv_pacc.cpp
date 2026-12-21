@@ -1128,10 +1128,11 @@ __attribute__((always_inline)) inline void accumulate_paired_projection(
         "vl", "vtype", "memory");
 }
 
-// Keep one weight load live across four 64-row tiles. After issuing the
-// first tile's four K pairs, its vector group can load the last activation tile.
-template <int Depth>
-__attribute__((always_inline)) inline void accumulate_paired_projection_four_rows(
+// Keep one weight load live across three or four 64-row tiles. After issuing
+// the first tile's four K pairs, its vector group can load the last activation
+// tile.
+template <int Depth, bool FourTiles>
+__attribute__((always_inline)) inline void accumulate_paired_projection_rows(
     const uint16_t* a0, const uint16_t* b) {
   const auto* a1 = a0 + (kTile * Depth);
   const auto* a2 = a1 + (kTile * Depth);
@@ -1160,27 +1161,25 @@ __attribute__((always_inline)) inline void accumulate_paired_projection_four_row
       "sf.mm.f.f mt4, v10, v26\n"
       "sf.mm.f.f mt0, v3, v27\n"
       "sf.mm.f.f mt4, v11, v27\n"
-      "vl8re16.v v0, (%[a3])\n"
-      "addi %[a3], %[a3], 1024\n"
+      ".if %[four]\nvl8re16.v v0, (%[a3])\n"
+      "addi %[a3], %[a3], 1024\n.endif\n"
       "sf.mm.f.f mt8, v16, v24\n"
-      "sf.mm.f.f mt12, v0, v24\n"
+      ".if %[four]\nsf.mm.f.f mt12, v0, v24\n.endif\n"
       "sf.mm.f.f mt8, v17, v25\n"
-      "sf.mm.f.f mt12, v1, v25\n"
+      ".if %[four]\nsf.mm.f.f mt12, v1, v25\n.endif\n"
       "sf.mm.f.f mt8, v18, v26\n"
-      "sf.mm.f.f mt12, v2, v26\n"
+      ".if %[four]\nsf.mm.f.f mt12, v2, v26\n.endif\n"
       "sf.mm.f.f mt8, v19, v27\n"
-      "sf.mm.f.f mt12, v3, v27\n"
+      ".if %[four]\nsf.mm.f.f mt12, v3, v27\n.endif\n"
       "addi %[blocks], %[blocks], -1\n"
-      "bnez %[blocks], 1b\n"
-      PROJECTION_XSFMM_END
+      "bnez %[blocks], 1b\n" PROJECTION_XSFMM_END
       : [a0] "+&r"(a0), [a1] "+&r"(a1), [a2] "+&r"(a2), [a3] "+&r"(a3),
         [b] "+&r"(b), [blocks] "+&r"(blocks)
-      : [edge] "r"(kTile), [pair] "r"(2)
-      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-        "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
-        "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
-        "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
-        "vl", "vtype", "memory");
+      : [four] "i"(FourTiles), [edge] "r"(kTile), [pair] "r"(2)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+        "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20",
+        "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30",
+        "v31", "vl", "vtype", "memory");
 }
 
 template <bool paired_columns = true>
@@ -1231,15 +1230,28 @@ void compute_paired_projection(const pacc_u* worker, PairedProjectionMessage& ms
     }
     w2_workers_barrier(msg);
 
-    if (extent == kProjectionRowPanel) {
+    // On a wide projection a three-tile tail reuses each weight load
+    // across all three rows. For four tiles split by columns, clip just
+    // the final store. A short, full-width row shard benefits from the
+    // finer column-pair schedule below when it competes with full shards.
+    const bool short_panel =
+        Depth == kPairedProjectionDepth && extent > 2 * kTile &&
+        (extent <= 3 * kTile || panel.columns < msg.stride);
+    if (extent == kProjectionRowPanel || short_panel) {
       for (int col = uid * kTile; uid < msg.team.active && col < panel.columns;
            col += msg.team.active * kTile) {
         const auto* b = panel.weight + size_t(col) * Depth;
-        accumulate_paired_projection_four_rows<Depth>(local, b);
+        if (extent > 3 * kTile) {
+          accumulate_paired_projection_rows<Depth, true>(local, b);
+        } else {
+          accumulate_paired_projection_rows<Depth, false>(local, b);
+        }
         auto* out = panel.output + size_t(first) * msg.stride + col;
-        for (long tile = 0; tile < kWorkersPerDevice; ++tile) {
-          store_paired_projection<false>(out + size_t(tile * kTile) * msg.stride,
-                                         msg.stride, kTile, tile * (4L << 27));
+        for (long tile = 0; tile * kTile < extent; ++tile) {
+          store_paired_projection<false>(
+              out + size_t(tile * kTile) * msg.stride, msg.stride,
+              std::min(kTile, extent - static_cast<int>(tile) * kTile),
+              tile * (4L << 27));
         }
         asm volatile(PROJECTION_XSFMM_BEGIN "sf.vtdiscard\n" PROJECTION_XSFMM_END ::: "memory");
       }
@@ -1339,14 +1351,17 @@ __attribute__((always_inline)) inline void transfer_projection_tiles(
   ".endif\n" \
   "addi %[" #pointer "], %[" #pointer "], %[step_bytes]\n"
 
-template <bool init, int k_step = 2>
+template <bool init, int k_step = 2, bool pair_input = false,
+          int Depth = kWideDepthPanel>
 __attribute__((always_inline)) inline void accumulate_projection_four_columns(
     const uint16_t* a, const uint16_t* b0) {
   static_assert(k_step == 1 || k_step == 2);
-  const auto* b1 = b0 + kWideSliceWords;
-  const auto* b2 = b1 + kWideSliceWords;
-  const auto* b3 = b2 + kWideSliceWords;
-  int blocks = kWideDepthPanel / (4 * k_step);
+  static_assert(!pair_input || k_step == 2);
+  static_assert(Depth % (4 * k_step) == 0);
+  const auto* b1 = b0 + kTile * Depth;
+  const auto* b2 = b1 + kTile * Depth;
+  const auto* b3 = b2 + kTile * Depth;
+  int blocks = Depth / (4 * k_step);
   asm volatile(
       PROJECTION_XSFMM_BEGIN
       "sf.vsettnt zero, %[edge], e16alt, w2\n"
@@ -1355,6 +1370,12 @@ __attribute__((always_inline)) inline void accumulate_projection_four_columns(
       "sf.vtzero.t mt8\nsf.vtzero.t mt12\n.endif\n"
       "1:\n"
       LOAD_PROJECTION_K(v0, a)
+      // Match the packed weight's even/odd K order in registers. This
+      // preserves the router's reusable K-major input in host memory.
+      ".if %[shuffle]\n"
+      "vmv1r.v v8,v1\nvmv1r.v v1,v2\nvmv1r.v v2,v4\nvmv1r.v v4,v8\n"
+      "vmv1r.v v8,v3\nvmv1r.v v3,v6\nvmv1r.v v6,v5\nvmv1r.v v5,v8\n"
+      ".endif\n"
       LOAD_PROJECTION_K(v8, b0)
       LOAD_PROJECTION_K(v16, b1)
       LOAD_PROJECTION_K(v24, b2)
@@ -1372,7 +1393,7 @@ __attribute__((always_inline)) inline void accumulate_projection_four_columns(
       : [a] "+&r"(a), [b0] "+&r"(b0), [b1] "+&r"(b1), [b2] "+&r"(b2),
         [b3] "+&r"(b3), [blocks] "+&r"(blocks)
       : [edge] "r"(kTile), [pair] "r"(k_step), [k_step] "i"(k_step),
-        [step_bytes] "i"(512 * k_step), [init] "i"(init)
+        [step_bytes] "i"(512 * k_step), [init] "i"(init), [shuffle] "i"(pair_input)
       : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
         "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
         "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
@@ -1381,6 +1402,43 @@ __attribute__((always_inline)) inline void accumulate_projection_four_columns(
 }
 
 #undef LOAD_PROJECTION_K
+
+// Each device can stage its entire share of a narrow projection in SRAM.
+// All four harts copy their tiles, including harts excluded from XSfmm.
+// Active ranks own disjoint 64-row by 256-column output panels.
+template <int Depth, int Panels>
+__pacc_kernel__ void resident_projection_kernel(const pacc_u* worker,
+                                                void* argument) {
+  auto& msg = *static_cast<PairedProjectionMessage*>(argument);
+  const auto& panel = msg.main;
+  const int rank = msg.team.rank[worker->uid];
+  auto* sram = static_cast<uint16_t*>(worker->sram);
+  constexpr int words = Panels * kTile * Depth;
+  static_assert(words * sizeof(uint16_t) * kWorkersPerDevice <=
+                kDeviceSramBytes);
+  const int offset = rank * words;
+  for (int i = 0, vl; i < words; i += vl) {
+    vl = __riscv_vsetvl_e16m8(words - i);
+    const auto data = __riscv_vle16_v_u16m8(panel.weight + offset + i, vl);
+    __riscv_vse16_v_u16m8(sram + offset + i, data, vl);
+  }
+  w2_workers_barrier(msg);
+  if (rank >= msg.team.active) return;
+  const int tasks = ((panel.rows - 1) / kTile + 1) * Panels;
+  for (int task = rank; task < tasks; task += msg.team.active) {
+    const int r = task / Panels * kTile;
+    const int c = task % Panels * kWideColumnPanel;
+    const auto* a = panel.input + size_t(r) * Depth;
+    accumulate_projection_four_columns<true, 2, true, Depth>(a,
+                                                             sram + c * Depth);
+    auto* dst = panel.output + size_t(r) * msg.stride + c;
+    const int rows = std::min(panel.rows - r, kTile);
+    store_paired_projection(dst, msg.stride, rows, 0);
+    store_paired_projection(dst + 2 * kTile, msg.stride, rows, 8L << 27);
+  }
+  asm volatile(PROJECTION_XSFMM_BEGIN "sf.vtdiscard\n" PROJECTION_XSFMM_END ::
+                   : "memory");
+}
 
 // Store all four adjacent tiles in a single row pass.
 __attribute__((always_inline)) inline void store_wide_projection(__bf16* out,
@@ -1823,22 +1881,41 @@ bool supports_paired_projection(int k, int n) {
 
 void launch_paired_projection(const Devices& devices, const uint16_t* packed_x,
                               const uint16_t* weight, __bf16* output, int m, int depth, int n) {
-  // Keep the main 256-row panels on their usual devices. A short tail
-  // uses all four devices across columns within the same submission.
-  const int remainder = m % (2 * kProjectionRowPanel);
+  // Weight staging pays for itself once complete row groups can reuse
+  // the local copy. The smaller depth needs two column panels per device.
+  const bool resident =
+      (depth == kWideDepthPanel && n == kDevices * kWideColumnPanel &&
+       m > 2 * kTile) ||
+      (depth == kExpertIntermediate && n == 2 * kDevices * kWideColumnPanel &&
+       m >= kProjectionRowPanel);
+  // Main rows of wide projections are integral 256-row panels split two
+  // or four ways. Partition the residual across all devices by columns.
+  // Splitting that residual by rows can create four partial panels.
+  // A nearly full last tile needs no extra panel or barrier.
+  constexpr int row_pair = 2 * kProjectionRowPanel;
+  const int remainder = m % row_pair;
   const int tail_rows =
-      m >= 4 * kProjectionRowPanel && remainder <= 3 * kTile ? remainder : 0;
+      !resident && m >= row_pair && remainder <= row_pair - kTile ? remainder
+                                                                  : 0;
   const int main_rows = m - tail_rows;
-  const int row_tiles = (main_rows + kTile - 1) / kTile;
+  const int row_tiles = (main_rows - 1) / kTile + 1;
   int row_parts = 1;
-  if (row_tiles >= 13 && (row_tiles % 16 == 0 || row_tiles % 16 >= 13)) {
-    row_parts = 4;
-  } else if (row_tiles >= 8 && row_tiles % 8 == 0) {
-    row_parts = 2;
+  if (!resident) {
+    if (row_tiles % (4 * kWorkersPerDevice) == 0) {
+      row_parts = 4;
+    } else if (row_tiles % (2 * kWorkersPerDevice) == 0) {
+      row_parts = 2;
+    }
   }
   const int column_parts = kDevices / row_parts;
   const int columns = n / column_parts;
   const int tail_columns = n / kDevices;
+  const auto kernel =
+      depth == kExpertIntermediate
+          ? (resident ? resident_projection_kernel<kExpertIntermediate, 2>
+                      : paired_projection_kernel<kExpertIntermediate>)
+          : (resident ? resident_projection_kernel<kWideDepthPanel, 1>
+                      : paired_projection_kernel<kWideDepthPanel>);
   PairedProjectionMessage messages[kDevices] = {};
   unsigned long tickets[kDevices];
   for (int d = 0; d < kDevices; ++d) {
@@ -1858,7 +1935,6 @@ void launch_paired_projection(const Devices& devices, const uint16_t* packed_x,
                   weight + size_t(tail_col) * depth,
                   output + size_t(main_rows) * n + tail_col, tail_rows, tail_columns};
     }
-    const auto kernel = depth == 512 ? paired_projection_kernel<512> : paired_projection_kernel<2048>;
     tickets[d] = pacc_launch_kernel_nowait(devices.handles[d], kernel, &messages[d]);
   }
   for (int d = 0; d < kDevices; ++d) {

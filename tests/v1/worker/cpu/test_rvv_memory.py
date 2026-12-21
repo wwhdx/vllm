@@ -5,6 +5,7 @@
 
 import gc
 import mmap
+from threading import Lock, local
 from unittest.mock import Mock, patch
 
 import pytest
@@ -71,18 +72,69 @@ def test_shared_inputs_are_private_and_reusable():
     assert not larger.any() and first[42].item() == 17
 
 
-def test_distinct_shared_projection_storage():
+def _shared_backend():
     pacc = PACCLinearBackend.__new__(PACCLinearBackend)
     pacc.page_size = PAGE
     pacc.calls = {}
+    pacc.devices = object()
+    pacc.lock = Lock()
     pacc.library = Mock()
     pacc.offload_shared_expert = True
-    pacc.gemm_shared_paired = Mock()
+    pacc.gemm_shared_paired = Mock(return_value=0)
     pacc.pack_paired = Mock(return_value=0)
+    pacc._shared_input = local()
+    pacc._packed_shared_input = None
+    pacc.fp32 = pacc.packed_x = None
+    return pacc
+
+
+@pytest.mark.parametrize(("n", "k"), [(1024, 2048), (2048, 512)])
+def test_single_shared_projection_storage(n, k):
+    pacc = _shared_backend()
+    weight = torch.ones((n, k), dtype=torch.bfloat16)
+    result = pacc.prepare(weight)
+    assert result is not None and result.shared_paired is result.tensor
+    assert result.tensor.data_ptr() != weight.data_ptr()
+    assert result.tensor.shape == weight.shape and result.tensor.is_contiguous()
+    assert pacc.calls["pacc_bf16_weight_bytes"] == weight.nbytes
+    pacc.library.rvv_pacc_pack_bf16.assert_not_called()
+    pacc.pack_paired.assert_called_once()
+    x = torch.zeros((128, k), dtype=weight.dtype)
+    y = torch.empty((128, n), dtype=weight.dtype)
+    assert pacc.run(x, result, y, 128, k, n)
+    args = pacc.gemm_shared_paired.call_args.args
+    assert args[2] == result.tensor.data_ptr() and args[-1] is False
+    assert pacc.fp32 is None
+    pacc.gemm_shared_paired.return_value = -22
+    assert not pacc.run(x, result, y, 128, k, n)
+    pacc.library.rvv_pacc_gemm_bf16.assert_not_called()
+
+
+def test_reuse_consumes_only_the_matching_router_input():
+    pacc = _shared_backend()
+    x = torch.zeros((512, 2048), dtype=torch.bfloat16)
+    y = torch.empty((512, 1024), dtype=x.dtype)
+    result = pacc.prepare(torch.ones((1024, 2048), dtype=x.dtype))
+    assert result is not None
+    pacc._packed_input(*x.shape)
+    with pacc.reuse_shared_input(x):
+        pacc._packed_shared_input = pacc.shared_input_token(x)
+        assert pacc.run(x, result, y, 512, 2048, 1024)
+        assert pacc.gemm_shared_paired.call_args.args[-1] is True
+        assert pacc.run(x, result, y, 512, 2048, 1024)
+        assert pacc.gemm_shared_paired.call_args.args[-1] is False
+    assert pacc.calls["pacc_shared_expert_input_reuse"] == 1
+
+
+def test_shared_projection_without_paired_abi():
+    pacc = _shared_backend()
+    pacc.gemm_shared_paired = None
     weight = torch.ones((1024, 2048), dtype=torch.bfloat16)
     result = pacc.prepare(weight)
-    assert result is not None and result.shared_paired is not None
-    buffers = (weight, result.tensor, result.shared_paired)
-    assert len({x.data_ptr() for x in buffers}) == 3
-    assert all(x.shape == weight.shape and x.is_contiguous() for x in buffers)
-    assert pacc.calls["pacc_bf16_weight_bytes"] == 2 * weight.nbytes
+    assert result is not None and result.shared_paired is None
+    pacc.library.rvv_pacc_pack_bf16.assert_called_once()
+    pacc.pack_paired.assert_not_called()
+    x = torch.zeros((128, 2048), dtype=weight.dtype)
+    y = torch.empty((128, 1024), dtype=weight.dtype)
+    assert pacc.run(x, result, y, 128, 2048, 1024)
+    pacc.library.rvv_pacc_gemm_bf16.assert_called_once()
