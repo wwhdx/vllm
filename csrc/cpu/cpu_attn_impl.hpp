@@ -1167,6 +1167,19 @@ class AttentionScheduler {
 inline constexpr int32_t RvvPrefillPairedMinKvTokens = 8192;
 
 #if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+extern "C" void cpu_attn_rvv_bf16_qk32_packed_partial(
+    const void* query, const void* key, float* logits, int32_t rows,
+    int32_t cols, int64_t ldb, int64_t ldc);
+void cpu_attn_rvv_bf16_pv_pair_partial(const float (*probability)[8 * 32],
+                                       const void* const* value,
+                                       const float (*rescale)[8],
+                                       const uint8_t* masks, float* output,
+                                       int32_t last_tokens, bool accumulate);
+void cpu_attn_rvv_bf16_pv_pair_partial(const float (*probability)[16 * 32],
+                                       const void* const* value,
+                                       const float (*rescale)[16],
+                                       const uint16_t* masks, float* output,
+                                       int32_t last_tokens, bool accumulate);
 extern "C" void cpu_attn_rvv_bf16_qk32_packed(
     const void* query, const void* key, float* logits, int64_t ldb, int64_t ldc);
 extern "C" void cpu_attn_rvv_bf16_pv8_tiled_pair(
@@ -1367,6 +1380,10 @@ class AttentionMainLoop {
     //  - debug_info
     void operator()(DEFINE_CPU_ATTENTION_PARAMS) {
       const bool use_tiled_kv = ISAType == ISA::RVV && tiled_kv;
+      // The final aligned tile may extend past the slots written for this
+      // request. Keep the aligned logits stride and omit padding from QK/PV.
+      const int32_t padding =
+          ISAType == ISA::RVV ? std::max(0, kv_tile_end_pos - kv_end_pos) : 0;
       // k_cache_token_group_stride: stride of K cache when move to next
       // BlockSizeAlignment tokens in a block
       const int64_t k_cache_token_group_stride =
@@ -1417,11 +1434,16 @@ class AttentionMainLoop {
             // By default, logits_buffer, q_buffer and k_cache are row-major,
             // but may be packed by ISA implementation.
             if constexpr (ISAType == ISA::RVV) {
+              const int32_t valid_keys =
+                  block_group_idx + 1 == remaining_group_num
+                      ? blocksize_alignment - padding
+                      : blocksize_alignment;
               tile_gemm_t::template gemm<AttentionGemmPhase::QK, head_dim>(
                   q_head_num, q_heads_buffer, k_cache_block_ptr,
                   curr_logits_buffer, head_dim,
-                  use_tiled_kv ? blocksize_alignment : block_size, kv_tile_token_num,
-                  block_size, head_dim, false, qk_bf16, packed_query);
+                  use_tiled_kv ? blocksize_alignment : block_size,
+                  kv_tile_token_num, block_size, head_dim, false, qk_bf16,
+                  packed_query, valid_keys);
             } else {
               tile_gemm_t::template gemm<AttentionGemmPhase::QK, head_dim>(
                   q_head_num, q_heads_buffer, k_cache_block_ptr,
@@ -1527,6 +1549,9 @@ class AttentionMainLoop {
               std::min(remaining_group_num, curr_group_num_in_block);
           int32_t curr_token_num =
               curr_group_num_in_block * blocksize_alignment;
+          // A masked probability does not suppress 0 * NaN from a V lane.
+          const int32_t valid_tokens =
+              curr_token_num - (block_idx + 1 == end_block_idx ? padding : 0);
 
           for (int32_t head_dim_group_idx = 0;
                head_dim_group_idx < head_dim_group_num; ++head_dim_group_idx) {
@@ -1544,19 +1569,22 @@ class AttentionMainLoop {
               for (int32_t group = 0; group < curr_group_num_in_block; ++group) {
                 tile_gemm_t::template gemm<AttentionGemmPhase::PV, -1>(
                     q_head_num,
-                    curr_prob_buffer + group * blocksize_alignment *
-                                           probability_token_stride,
+                    curr_prob_buffer +
+                        group * blocksize_alignment * probability_token_stride,
                     v_cache_block_ptr + group * v_cache_token_group_stride +
                         col_offset,
-                    curr_partial_q_buffer, prob_buffer_stride, RvvTiledValueWidth,
-                    head_dim, block_size, blocksize_alignment,
+                    curr_partial_q_buffer, prob_buffer_stride,
+                    RvvTiledValueWidth, head_dim, block_size,
+                    std::min<int32_t>(
+                        blocksize_alignment,
+                        valid_tokens - group * blocksize_alignment),
                     accum_c || group > 0);
               }
             } else {
               tile_gemm_t::template gemm<AttentionGemmPhase::PV, -1>(
                   q_head_num, curr_prob_buffer, v_cache_block_ptr,
                   curr_partial_q_buffer, prob_buffer_stride, head_dim, head_dim,
-                  block_size, curr_token_num, accum_c);
+                  block_size, valid_tokens, accum_c);
               v_cache_block_ptr += v_cache_head_group_stride;
             }
 
@@ -1597,14 +1625,20 @@ class AttentionMainLoop {
         const int64_t page = block_table[pos / block_size];
         const int64_t offset = page * cache_block_stride +
                                (pos % block_size) * head_dim;
-        cpu_attn_rvv_bf16_qk32_packed(packed_query, key_cache + offset,
-                                      probability[tile], tokens, tokens);
-        if constexpr (query_tokens == 2) {
-          cpu_attn_rvv_bf16_qk32_packed(
-              static_cast<const __bf16*>(packed_query) +
-                  heads_per_kv * head_dim,
-              key_cache + offset, probability[tile] + heads_per_kv * tokens,
-              tokens, tokens);
+        if (kv_end_pos - pos < tokens) {
+          cpu_attn_rvv_bf16_qk32_packed_partial(
+              packed_query, key_cache + offset, probability[tile], heads,
+              kv_end_pos - pos, tokens, tokens);
+        } else {
+          cpu_attn_rvv_bf16_qk32_packed(packed_query, key_cache + offset,
+                                        probability[tile], tokens, tokens);
+          if constexpr (query_tokens == 2) {
+            cpu_attn_rvv_bf16_qk32_packed(
+                static_cast<const __bf16*>(packed_query) +
+                    heads_per_kv * head_dim,
+                key_cache + offset, probability[tile] + heads_per_kv * tokens,
+                tokens, tokens);
+          }
         }
         apply_mask(probability[tile], tokens, query_pos, kv_end_pos, pos,
                    pos + tokens, query_tokens, heads_per_kv, -1, 0);
@@ -1615,7 +1649,13 @@ class AttentionMainLoop {
                             false, rescale[tile], &rescale_mask[tile]);
         values[tile] = value_cache + offset;
       }
-      if constexpr (query_tokens == 1) {
+      // Both tiles are present. Only the second can end in a partial group.
+      const int32_t last_tokens = kv_end_pos - tile_start - tokens;
+      if (last_tokens < tokens) {
+        cpu_attn_rvv_bf16_pv_pair_partial(probability, values, rescale,
+                                          rescale_mask, output, last_tokens,
+                                          !first_tile);
+      } else if constexpr (query_tokens == 1) {
         cpu_attn_rvv_bf16_pv8_tiled_pair(probability, values, rescale,
                                         rescale_mask, output, !first_tile);
       } else {
@@ -2068,7 +2108,13 @@ class AttentionMainLoop {
                     sliding_window_size, current_group_causal);
             const int32_t kv_start_pos =
                 current_workitem_group->kv_split_pos_start;
-            const int32_t kv_end_pos = current_workitem_group->kv_split_pos_end;
+            // A split can end at the aligned scheduling boundary. The
+            // logical sequence length still bounds the RVV cache reads.
+            const int32_t split_end = current_workitem_group->kv_split_pos_end;
+            const int32_t kv_end_pos =
+                ISAType == ISA::RVV
+                    ? std::min(split_end, input->seq_lens[current_group_idx])
+                    : split_end;
             const int32_t curr_spilt_id = current_workitem_group->split_id;
             const int32_t q_token_id_start =
                 current_workitem_group->q_token_id_start;

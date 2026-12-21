@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 
@@ -56,27 +57,26 @@ template <int32_t Rows>
 inline void qk_full_key_line(const __bf16* __restrict query,
                              const __bf16* __restrict key,
                              float* __restrict logits, int32_t depth,
-                             int64_t lda, int64_t ldb, int64_t ldc) {
+                             int64_t lda, int64_t ldb, int64_t ldc,
+                             size_t vl = kFullKeyLine) {
   static_assert(Rows == 2 || Rows == 3);
-  const auto zero = __riscv_vfmv_v_f_f32m8(0.f, kFullKeyLine);
+  const auto zero = __riscv_vfmv_v_f_f32m8(0.f, vl);
   auto first = zero;
   auto second = zero;
   auto third = zero;
   #pragma GCC unroll 2
   for (int32_t k = 0; k < depth; ++k) {
-    const auto keys = __riscv_vle16_v_bf16m4(key + k * ldb, kFullKeyLine);
-    first = __riscv_vfwmaccbf16_vf_f32m8(first, query[k], keys, kFullKeyLine);
-    second = __riscv_vfwmaccbf16_vf_f32m8(second, query[lda + k], keys,
-                                          kFullKeyLine);
+    const auto keys = __riscv_vle16_v_bf16m4(key + k * ldb, vl);
+    first = __riscv_vfwmaccbf16_vf_f32m8(first, query[k], keys, vl);
+    second = __riscv_vfwmaccbf16_vf_f32m8(second, query[lda + k], keys, vl);
     if constexpr (Rows == 3) {
-      third = __riscv_vfwmaccbf16_vf_f32m8(third, query[2 * lda + k], keys,
-                                           kFullKeyLine);
+      third = __riscv_vfwmaccbf16_vf_f32m8(third, query[2 * lda + k], keys, vl);
     }
   }
-  __riscv_vse32_v_f32m8(logits, first, kFullKeyLine);
-  __riscv_vse32_v_f32m8(logits + ldc, second, kFullKeyLine);
+  __riscv_vse32_v_f32m8(logits, first, vl);
+  __riscv_vse32_v_f32m8(logits + ldc, second, vl);
   if constexpr (Rows == 3) {
-    __riscv_vse32_v_f32m8(logits + 2 * ldc, third, kFullKeyLine);
+    __riscv_vse32_v_f32m8(logits + 2 * ldc, third, vl);
   }
 }
 
@@ -233,10 +233,9 @@ extern "C" void cpu_attn_rvv_bf16_pv16(const float* probability,
 #if __riscv_v_min_vlen == 128
 namespace {
 
-__attribute__((always_inline)) inline void accumulate_pv_tiled_four_heads(
-    const float* probability, const __bf16* value, vfloat32m4_t& a0,
-    vfloat32m4_t& a1, vfloat32m4_t& a2, vfloat32m4_t& a3) {
-  int positions = 32 / 4;
+__attribute__((always_inline)) inline void accumulate_pv_quartets(
+    const float*& probability, const __bf16*& value, vfloat32m4_t& a0,
+    vfloat32m4_t& a1, vfloat32m4_t& a2, vfloat32m4_t& a3, int positions) {
   const __bf16* next;
   constexpr int pitch = cpu_attention::RvvTiledValueWidth * sizeof(__bf16);
 
@@ -286,15 +285,35 @@ __attribute__((always_inline)) inline void accumulate_pv_tiled_four_heads(
         "vl", "vtype", "memory");
 }
 
+__attribute__((always_inline)) inline void accumulate_pv_tiled_four_heads(
+    const float* probability, const __bf16* value, vfloat32m4_t& a0,
+    vfloat32m4_t& a1, vfloat32m4_t& a2, vfloat32m4_t& a3, int32_t depth = 32) {
+  int positions = depth / 4;
+  if (positions > 0) {
+    accumulate_pv_quartets(probability, value, a0, a1, a2, a3, positions);
+  }
+  // The assembly updates both input pointers past the last complete quartet.
+  for (int k = 0; k < depth % 4; ++k) {
+    const auto raw = __riscv_vle16_v_bf16m2(
+        value + k * cpu_attention::RvvTiledValueWidth, 16);
+    const auto row = __riscv_vfwcvtbf16_f_f_v_f32m4(raw, 16);
+    a0 = __riscv_vfmacc_vf_f32m4(a0, probability[k], row, 16);
+    a1 = __riscv_vfmacc_vf_f32m4(a1, probability[32 + k], row, 16);
+    a2 = __riscv_vfmacc_vf_f32m4(a2, probability[64 + k], row, 16);
+    a3 = __riscv_vfmacc_vf_f32m4(a3, probability[96 + k], row, 16);
+  }
+}
+
 void pv_tiled_four_heads(const float* probability, const __bf16* value,
-                         float* output, int64_t ldc, bool accumulate) {
+                         float* output, int64_t ldc, bool accumulate,
+                         int32_t depth = 32) {
   constexpr size_t cols = 16;
   const auto zero = __riscv_vfmv_v_f_f32m4(0.f, cols);
   auto a0 = accumulate ? __riscv_vle32_v_f32m4(output, cols) : zero;
   auto a1 = accumulate ? __riscv_vle32_v_f32m4(output + ldc, cols) : zero;
   auto a2 = accumulate ? __riscv_vle32_v_f32m4(output + 2 * ldc, cols) : zero;
   auto a3 = accumulate ? __riscv_vle32_v_f32m4(output + 3 * ldc, cols) : zero;
-  accumulate_pv_tiled_four_heads(probability, value, a0, a1, a2, a3);
+  accumulate_pv_tiled_four_heads(probability, value, a0, a1, a2, a3, depth);
   __riscv_vse32_v_f32m4(output, a0, cols);
   __riscv_vse32_v_f32m4(output + ldc, a1, cols);
   __riscv_vse32_v_f32m4(output + 2 * ldc, a2, cols);
@@ -303,17 +322,30 @@ void pv_tiled_four_heads(const float* probability, const __bf16* value,
 
 }  // namespace
 
-extern "C" void cpu_attn_rvv_bf16_pv8_tiled(const float* probability,
-                                            const void* value_cache,
-                                            float* output, int64_t ldc,
-                                            bool accumulate) {
+static inline void pv8_tiled(const float* probability, const void* value_cache,
+                             float* output, int32_t depth, int64_t ldc,
+                             bool accumulate) {
   const auto* value = static_cast<const __bf16*>(value_cache);
   for (int row = 0; row < 8; row += 4) {
     for (int col = 0; col < 32; col += 16) {
       pv_tiled_four_heads(probability + row * 32, value + col,
-                          output + row * ldc + col, ldc, accumulate);
+                          output + row * ldc + col, ldc, accumulate, depth);
     }
   }
+}
+
+extern "C" void cpu_attn_rvv_bf16_pv8_partial(const float* probability,
+                                              const void* value_cache,
+                                              float* output, int32_t depth,
+                                              int64_t ldc, bool accumulate) {
+  pv8_tiled(probability, value_cache, output, depth, ldc, accumulate);
+}
+
+extern "C" void cpu_attn_rvv_bf16_pv8_tiled(const float* probability,
+                                            const void* value_cache,
+                                            float* output, int64_t ldc,
+                                            bool accumulate) {
+  pv8_tiled(probability, value_cache, output, 32, ldc, accumulate);
 }
 
 namespace {
@@ -322,7 +354,7 @@ template <int heads, typename RescaleMask>
 void pv_tiled_pair(const float (*probability)[heads * 32],
                    const void* const* value, const float (*rescale)[heads],
                    const RescaleMask* rescale_mask, float* output,
-                   bool accumulate) {
+                   bool accumulate, int32_t last_tokens = 32) {
   constexpr int cols = 16;
   constexpr int head_dim = 256;
   constexpr int positions = 32;
@@ -350,7 +382,8 @@ void pv_tiled_pair(const float (*probability)[heads * 32],
         }
         accumulate_pv_tiled_four_heads(
             probability[tile] + head * positions,
-            static_cast<const __bf16*>(value[tile]) + offset, a0, a1, a2, a3);
+            static_cast<const __bf16*>(value[tile]) + offset, a0, a1, a2, a3,
+            tile == 0 ? positions : last_tokens);
       }
       __riscv_vse32_v_f32m4(dst, a0, cols);
       __riscv_vse32_v_f32m4(dst + head_dim, a1, cols);
@@ -361,6 +394,28 @@ void pv_tiled_pair(const float (*probability)[heads * 32],
 }
 
 }  // namespace
+
+namespace cpu_attention {
+
+void cpu_attn_rvv_bf16_pv_pair_partial(const float (*probability)[8 * 32],
+                                       const void* const* value,
+                                       const float (*rescale)[8],
+                                       const uint8_t* masks, float* output,
+                                       int32_t last_tokens, bool accumulate) {
+  pv_tiled_pair<8>(probability, value, rescale, masks, output, accumulate,
+                   last_tokens);
+}
+
+void cpu_attn_rvv_bf16_pv_pair_partial(const float (*probability)[16 * 32],
+                                       const void* const* value,
+                                       const float (*rescale)[16],
+                                       const uint16_t* masks, float* output,
+                                       int32_t last_tokens, bool accumulate) {
+  pv_tiled_pair<16>(probability, value, rescale, masks, output, accumulate,
+                    last_tokens);
+}
+
+}  // namespace cpu_attention
 
 extern "C" void cpu_attn_rvv_bf16_pv8_tiled_pair(
     const float (*probability)[8 * 32], const void* const* value,
@@ -383,17 +438,25 @@ namespace {
 // A short QK tile and a two-row PV tile both multiply FP32 scalars by
 // BF16 rows. Widen two rows per vtype change. Keep the short query in
 // FP32 even when the long-context path packs queries as BF16.
-template <bool Contiguous>
+// Partial QK uses VL-bounded loads for both strided key rows. Whole-register
+// loads ignore VL and would consume padding after the last mapped slot.
+template <bool Contiguous, bool Partial = false>
 __attribute__((always_inline)) inline void accumulate_two_rows(
     const float* x0, const float* x1, const __bf16* weights, int depth,
-    int64_t ldb, vfloat32m8_t& first, vfloat32m8_t& second) {
+    int64_t ldb, vfloat32m8_t& first, vfloat32m8_t& second, int32_t vl = 32) {
   const float* end = x0 + depth;
   const auto stride = ldb * sizeof(__bf16);
   asm volatile(
       R"(
       1:
       .irp i, 0,8,16,24
-        .if %c[contiguous]
+        .if %c[partial]
+          vsetvli zero, %[cols], e16, m4, ta, ma
+          vle16.v v24, (%[w])
+          add %[w], %[w], %[stride]
+          vle16.v v28, (%[w])
+          add %[w], %[w], %[stride]
+        .elseif %c[contiguous]
           vl8re16.v v24, (%[w])
           addi %[w], %[w], 128
         .else
@@ -402,7 +465,9 @@ __attribute__((always_inline)) inline void accumulate_two_rows(
           vl4re16.v v28, (%[w])
           add %[w], %[w], %[stride]
         .endif
-        vsetvli t0, zero, e16, m4, ta, ma
+        .if !%c[partial]
+          vsetvli t0, zero, e16, m4, ta, ma
+        .endif
         vfwcvtbf16.f.f.v v16, v24
         vfwcvtbf16.f.f.v v24, v28
         flw ft0, \i(%[x0])
@@ -421,13 +486,29 @@ __attribute__((always_inline)) inline void accumulate_two_rows(
     )"
       : [a] "+&vr"(first), [b] "+&vr"(second), [w] "+&r"(weights),
         [x0] "+&r"(x0), [x1] "+&r"(x1)
-      : [end] "r"(end), [stride] "r"(stride), [contiguous] "i"(Contiguous)
+      : [end] "r"(end), [stride] "r"(stride), [contiguous] "i"(Contiguous),
+        [partial] "i"(Partial), [cols] "r"(vl)
       : "t0", "ft0", "ft1", "ft2", "ft3", "vl", "vtype", "memory", "v16", "v17",
         "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
         "v28", "v29", "v30", "v31");
 }
 
 }  // namespace
+
+extern "C" void cpu_attn_rvv_bf16_qk2_partial(const float* query,
+                                              const void* key, float* logits,
+                                              int32_t cols, int64_t lda,
+                                              int64_t ldb, int64_t ldc) {
+  const auto* keys = static_cast<const __bf16*>(key);
+  auto first = __riscv_vfmv_v_f_f32m8(0.f, cols);
+  auto second = first;
+  accumulate_two_rows<false, true>(query, query + lda, keys, 256, ldb, first,
+                                   second, cols);
+  __riscv_vse32_v_f32m8(logits, first, cols);
+  __riscv_vse32_v_f32m8(logits + ldc, second, cols);
+  std::fill(logits + cols, logits + 32, 0.f);
+  std::fill(logits + ldc + cols, logits + ldc + 32, 0.f);
+}
 
 extern "C" void cpu_attn_rvv_bf16_qk2(const float* query, const void* key,
                                       float* logits, int64_t lda, int64_t ldc) {
@@ -515,6 +596,28 @@ inline void pack_query(const float* source, __bf16* packed, long elements) {
 }
 
 }  // namespace
+
+extern "C" void cpu_attn_rvv_bf16_qk32_packed_partial(
+    const void* query, const void* key, float* logits, int32_t rows,
+    int32_t cols, int64_t ldb, int64_t ldc) {
+  constexpr int depth = 256;
+  const auto* packed = static_cast<const __bf16*>(query);
+  const auto* keys = static_cast<const __bf16*>(key);
+  // A partial group must not read K lanes beyond the request. Preserve
+  // the full 32-lane logits pitch used by masking and softmax.
+  for (int row = 0; row < rows; row += 8) {
+    for (int i = 0; i < 8; ++i) {
+      std::fill(logits + i * ldc + cols, logits + i * ldc + 32, 0.f);
+    }
+    qk_full_key_line<3>(packed, keys, logits, depth, depth, ldb, ldc, cols);
+    qk_full_key_line<3>(packed + 3 * depth, keys, logits + 3 * ldc, depth,
+                        depth, ldb, ldc, cols);
+    qk_full_key_line<2>(packed + 6 * depth, keys, logits + 6 * ldc, depth,
+                        depth, ldb, ldc, cols);
+    logits += 8 * ldc;
+    packed += 8 * depth;
+  }
+}
 
 extern "C" void cpu_attn_rvv_bf16_qk32_packed(const void* query,
                                               const void* key, float* logits,

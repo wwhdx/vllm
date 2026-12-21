@@ -31,12 +31,20 @@ extern "C" void cpu_attn_rvv_bf16_qk(const float* query, const void* key,
                                      int32_t depth, int64_t lda, int64_t ldb,
                                      int64_t ldc);
     #if __riscv_v_min_vlen == 128
+extern "C" void cpu_attn_rvv_bf16_qk2_partial(const float* query,
+                                              const void* key, float* logits,
+                                              int32_t cols, int64_t lda,
+                                              int64_t ldb, int64_t ldc);
 extern "C" void cpu_attn_rvv_bf16_qk2(const float* query, const void* key,
                                       float* logits, int64_t lda, int64_t ldc);
 extern "C" void cpu_attn_rvv_bf16_pv2(const float* probability,
                                       const void* value, float* output,
                                       int32_t depth, int64_t lda, int64_t ldb,
                                       int64_t ldc, bool accumulate);
+extern "C" void cpu_attn_rvv_bf16_pv8_partial(const float* probability,
+                                              const void* value_cache,
+                                              float* output, int32_t depth,
+                                              int64_t ldc, bool accumulate);
 extern "C" void cpu_attn_rvv_bf16_pv8_tiled(const float* probability,
                                             const void* value, float* output,
                                             int64_t ldc, bool accumulate);
@@ -59,40 +67,42 @@ namespace {
 // ============================================================================
 
 template <typename kv_cache_t>
-FORCE_INLINE fixed_fp32x8_t load_row8_B_as_f32(const kv_cache_t* p);
+FORCE_INLINE fixed_fp32x8_t load_row8_B_as_f32(const kv_cache_t* p, size_t vl);
 
 template <>
-FORCE_INLINE fixed_fp32x8_t load_row8_B_as_f32<float>(const float* p) {
-  return RVVI(__riscv_vle32_v_f32, LMUL_256)(p, 8);
+FORCE_INLINE fixed_fp32x8_t load_row8_B_as_f32<float>(const float* p,
+                                                      size_t vl) {
+  return RVVI(__riscv_vle32_v_f32, LMUL_256)(p, vl);
 }
 
 template <>
-FORCE_INLINE fixed_fp32x8_t load_row8_B_as_f32<c10::Half>(const c10::Half* p) {
+FORCE_INLINE fixed_fp32x8_t load_row8_B_as_f32<c10::Half>(const c10::Half* p,
+                                                          size_t vl) {
   #ifdef __riscv_zvfh
   fixed_fp16x8_t h = RVVI(__riscv_vle16_v_f16, LMUL_128)(
-      reinterpret_cast<const _Float16*>(p), 8);
-  return RVVI(__riscv_vfwcvt_f_f_v_f32, LMUL_256)(h, 8);
+      reinterpret_cast<const _Float16*>(p), vl);
+  return RVVI(__riscv_vfwcvt_f_f_v_f32, LMUL_256)(h, vl);
   #else
   alignas(16) float tmp[8];
-  for (int i = 0; i < 8; ++i) {
+  for (size_t i = 0; i < vl; ++i) {
     tmp[i] = static_cast<float>(p[i]);
   }
-  return RVVI(__riscv_vle32_v_f32, LMUL_256)(tmp, 8);
+  return RVVI(__riscv_vle32_v_f32, LMUL_256)(tmp, vl);
   #endif
 }
 
 template <>
 FORCE_INLINE fixed_fp32x8_t
-load_row8_B_as_f32<c10::BFloat16>(const c10::BFloat16* p) {
+load_row8_B_as_f32<c10::BFloat16>(const c10::BFloat16* p, size_t vl) {
   #ifdef __riscv_zvfbfmin
   fixed_bf16x8_t bf = RVVI(__riscv_vle16_v_bf16, LMUL_128)(
-      reinterpret_cast<const __bf16*>(p), 8);
-  return RVVI(__riscv_vfwcvtbf16_f_f_v_f32, LMUL_256)(bf, 8);
+      reinterpret_cast<const __bf16*>(p), vl);
+  return RVVI(__riscv_vfwcvtbf16_f_f_v_f32, LMUL_256)(bf, vl);
   #else
   fixed_u16x8_t raw = RVVI(__riscv_vle16_v_u16, LMUL_128)(
-      reinterpret_cast<const uint16_t*>(p), 8);
-  fixed_u32x8_t wide = RVVI(__riscv_vzext_vf2_u32, LMUL_256)(raw, 8);
-  fixed_u32x8_t shifted = RVVI(__riscv_vsll_vx_u32, LMUL_256)(wide, 16, 8);
+      reinterpret_cast<const uint16_t*>(p), vl);
+  fixed_u32x8_t wide = RVVI(__riscv_vzext_vf2_u32, LMUL_256)(raw, vl);
+  fixed_u32x8_t shifted = RVVI(__riscv_vsll_vx_u32, LMUL_256)(wide, 16, vl);
   return RVVI4(__riscv_vreinterpret_v_u32, LMUL_256, _f32, LMUL_256)(shifted);
   #endif
 }
@@ -113,10 +123,9 @@ FORCE_INLINE void gemm_micro_rvv_fma_Mx8_Ku4(
     const float* __restrict A,       // [M x K]
     const kv_cache_t* __restrict B,  // [K x 8]
     float* __restrict C,             // [M x 8]
-    int64_t lda, int64_t ldb, int64_t ldc, int32_t K, bool accumulate) {
+    int64_t lda, int64_t ldb, int64_t ldc, int32_t K, bool accumulate,
+    size_t vl) {
   static_assert(1 <= M && M <= 8, "M must be in [1,8]");
-
-  constexpr size_t vl = 8;
 
   #define ROWS_APPLY(OP) OP(0) OP(1) OP(2) OP(3) OP(4) OP(5) OP(6) OP(7)
   #define IF_M(i) if constexpr (M > (i))
@@ -145,7 +154,7 @@ FORCE_INLINE void gemm_micro_rvv_fma_Mx8_Ku4(
   for (; k + 3 < K; k += 4) {
     {
       fixed_fp32x8_t b =
-          load_row8_B_as_f32<kv_cache_t>(B + (int64_t)(k + 0) * ldb);
+          load_row8_B_as_f32<kv_cache_t>(B + (int64_t)(k + 0) * ldb, vl);
   #define STEP_K0(i)                                                          \
     IF_M(i) {                                                                 \
       acc##i = RVVI(__riscv_vfmacc_vf_f32, LMUL_256)(acc##i, *(a##i + k + 0), \
@@ -156,7 +165,7 @@ FORCE_INLINE void gemm_micro_rvv_fma_Mx8_Ku4(
     }
     {
       fixed_fp32x8_t b =
-          load_row8_B_as_f32<kv_cache_t>(B + (int64_t)(k + 1) * ldb);
+          load_row8_B_as_f32<kv_cache_t>(B + (int64_t)(k + 1) * ldb, vl);
   #define STEP_K1(i)                                                          \
     IF_M(i) {                                                                 \
       acc##i = RVVI(__riscv_vfmacc_vf_f32, LMUL_256)(acc##i, *(a##i + k + 1), \
@@ -167,7 +176,7 @@ FORCE_INLINE void gemm_micro_rvv_fma_Mx8_Ku4(
     }
     {
       fixed_fp32x8_t b =
-          load_row8_B_as_f32<kv_cache_t>(B + (int64_t)(k + 2) * ldb);
+          load_row8_B_as_f32<kv_cache_t>(B + (int64_t)(k + 2) * ldb, vl);
   #define STEP_K2(i)                                                          \
     IF_M(i) {                                                                 \
       acc##i = RVVI(__riscv_vfmacc_vf_f32, LMUL_256)(acc##i, *(a##i + k + 2), \
@@ -178,7 +187,7 @@ FORCE_INLINE void gemm_micro_rvv_fma_Mx8_Ku4(
     }
     {
       fixed_fp32x8_t b =
-          load_row8_B_as_f32<kv_cache_t>(B + (int64_t)(k + 3) * ldb);
+          load_row8_B_as_f32<kv_cache_t>(B + (int64_t)(k + 3) * ldb, vl);
   #define STEP_K3(i)                                                          \
     IF_M(i) {                                                                 \
       acc##i = RVVI(__riscv_vfmacc_vf_f32, LMUL_256)(acc##i, *(a##i + k + 3), \
@@ -190,7 +199,7 @@ FORCE_INLINE void gemm_micro_rvv_fma_Mx8_Ku4(
   }
 
   for (; k < K; ++k) {
-    fixed_fp32x8_t b = load_row8_B_as_f32<kv_cache_t>(B + (int64_t)k * ldb);
+    fixed_fp32x8_t b = load_row8_B_as_f32<kv_cache_t>(B + (int64_t)k * ldb, vl);
   #define TAIL_ROW(i)                                                        \
     IF_M(i) {                                                                \
       acc##i =                                                               \
@@ -214,37 +223,36 @@ FORCE_INLINE void gemm_micro_rvv_fma_Mx8_Ku4(
 // ============================================================================
 
 template <int32_t N, typename kv_cache_t>
-FORCE_INLINE void gemm_macro_rvv_fma_Mx8_Ku4(const float* __restrict A,
-                                             const kv_cache_t* __restrict B,
-                                             float* __restrict C, int32_t M,
-                                             int32_t K, int64_t lda,
-                                             int64_t ldb, int64_t ldc,
-                                             bool accumulate) {
+FORCE_INLINE void gemm_macro_rvv_fma_Mx8_Ku4(
+    const float* __restrict A, const kv_cache_t* __restrict B,
+    float* __restrict C, int32_t M, int32_t K, int64_t lda, int64_t ldb,
+    int64_t ldc, bool accumulate, int32_t cols = N) {
   static_assert(N % 8 == 0, "N must be a multiple of 8");
   for (int32_t m = 0; m < M;) {
     int32_t mb = (M - m >= 8) ? 8 : (M - m >= 4) ? 4 : (M - m >= 2) ? 2 : 1;
     const float* Ab = A + m * lda;
     float* Cb = C + m * ldc;
 
-    for (int32_t n = 0; n < N; n += 8) {
+    for (int32_t n = 0; n < cols; n += 8) {
+      const size_t vl = std::min(8, cols - n);
       const kv_cache_t* Bn = B + n;
       float* Cn = Cb + n;
       switch (mb) {
         case 8:
           gemm_micro_rvv_fma_Mx8_Ku4<8, kv_cache_t>(Ab, Bn, Cn, lda, ldb, ldc,
-                                                    K, accumulate);
+                                                    K, accumulate, vl);
           break;
         case 4:
           gemm_micro_rvv_fma_Mx8_Ku4<4, kv_cache_t>(Ab, Bn, Cn, lda, ldb, ldc,
-                                                    K, accumulate);
+                                                    K, accumulate, vl);
           break;
         case 2:
           gemm_micro_rvv_fma_Mx8_Ku4<2, kv_cache_t>(Ab, Bn, Cn, lda, ldb, ldc,
-                                                    K, accumulate);
+                                                    K, accumulate, vl);
           break;
         default:
           gemm_micro_rvv_fma_Mx8_Ku4<1, kv_cache_t>(Ab, Bn, Cn, lda, ldb, ldc,
-                                                    K, accumulate);
+                                                    K, accumulate, vl);
           break;
       }
     }
@@ -266,8 +274,37 @@ class TileGemmRVV {
       const int64_t lda, const int64_t ldb, const int64_t ldc,
       const int32_t block_size, const int32_t dynamic_k_size,
       const bool accum_c, [[maybe_unused]] const bool qk_bf16 = false,
-      [[maybe_unused]] const void* packed_query = nullptr) {
+      [[maybe_unused]] const void* packed_query = nullptr,
+      int32_t valid_keys = BLOCK_SIZE_ALIGNMENT) {
     if constexpr (phase == AttentionGemmPhase::QK) {
+      if (valid_keys < BLOCK_SIZE_ALIGNMENT) {
+  #if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
+        if constexpr (k_size == 256 &&
+                      std::is_same_v<kv_cache_t, c10::BFloat16>) {
+          if (m_size == 2 && !accum_c && __riscv_vlenb() == 16 &&
+              cpu_has_rvv_bf16_fma()) {
+            cpu_attn_rvv_bf16_qk2_partial(a_tile, b_tile, c_tile, valid_keys,
+                                          lda, ldb, ldc);
+            return;
+          }
+          if (packed_query != nullptr) {
+            cpu_attn_rvv_bf16_qk32_packed_partial(packed_query, b_tile, c_tile,
+                                                  m_size, valid_keys, ldb, ldc);
+            return;
+          }
+        }
+  #endif
+        // Use a short VL for the final key group. The following tiled
+        // softcap/ALiBi and mask passes still expect all logits initialized.
+        gemm_macro_rvv_fma_Mx8_Ku4<BLOCK_SIZE_ALIGNMENT, kv_cache_t>(
+            a_tile, b_tile, c_tile, m_size, k_size, lda, ldb, ldc, accum_c,
+            valid_keys);
+        for (int32_t row = 0; row < m_size; ++row) {
+          std::fill(c_tile + row * ldc + valid_keys,
+                    c_tile + row * ldc + BLOCK_SIZE_ALIGNMENT, 0.f);
+        }
+        return;
+      }
   #ifdef VLLM_RVV_BF16_ATTN
       if constexpr (std::is_same_v<kv_cache_t, c10::BFloat16>) {
     #if __riscv_v_min_vlen == 128
@@ -301,10 +338,14 @@ class TileGemmRVV {
   #ifdef VLLM_RVV_BF16_ATTN
       if constexpr (std::is_same_v<kv_cache_t, c10::BFloat16>) {
     #if __riscv_v_min_vlen == 128
-        if (m_size == 8 && dynamic_k_size == BLOCK_SIZE_ALIGNMENT &&
-            lda == BLOCK_SIZE_ALIGNMENT && ldb == RvvTiledValueWidth &&
-            ldc == 256 && cpu_has_rvv_bf16_fma()) {
-          cpu_attn_rvv_bf16_pv8_tiled(a_tile, b_tile, c_tile, ldc, accum_c);
+        if (m_size == 8 && lda == BLOCK_SIZE_ALIGNMENT &&
+            ldb == RvvTiledValueWidth && ldc == 256 && cpu_has_rvv_bf16_fma()) {
+          if (dynamic_k_size == BLOCK_SIZE_ALIGNMENT) {
+            cpu_attn_rvv_bf16_pv8_tiled(a_tile, b_tile, c_tile, ldc, accum_c);
+          } else {
+            cpu_attn_rvv_bf16_pv8_partial(a_tile, b_tile, c_tile,
+                                          dynamic_k_size, ldc, accum_c);
+          }
           return;
         }
         if (m_size == 2 && cpu_has_rvv_bf16_fma()) {

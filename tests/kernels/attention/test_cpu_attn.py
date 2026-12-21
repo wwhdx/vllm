@@ -3,6 +3,7 @@
 
 import functools
 import math
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
@@ -1251,6 +1252,121 @@ def test_varlen_with_paged_kv_normal_riscv(
         isa=isa,
         kv_cache_dtype=kv_cache_dtype,
     )
+
+
+@pytest.mark.parametrize(
+    ("shape", "tiled", "packed", "page"),
+    [
+        (((16, 272),), True, False, 1152),
+        (((1, 17),), True, True, 32),
+        (((1, 63),) * 8, True, True, 64),
+        (((1, 1153),), True, True, 1152),
+        (((1, 63),) * 16, True, False, 64),
+        (((1, 67), (3, 129), (2, 319)), True, False, 128),
+        (((5, 77),), False, False, 64),
+        (((2, 8255),), True, False, 1152),
+    ],
+)
+def test_rvv_attention_ignores_unwritten_slots(
+    shape: tuple[tuple[int, int], ...], tiled: bool, packed: bool, page: int
+) -> None:
+    """Poison unwritten slots in each page, including split and paired tails."""
+    if not torch.ops._C.cpu_attn_has_isa("rvv"):
+        pytest.skip("RVV kernel is unavailable")
+    if tiled and not torch.ops._C.cpu_attn_tiled_kv_value_width():
+        pytest.skip("RVV tiled KV layout is unavailable")
+
+    heads, kv_heads, dim, dtype = 16, 2, 256, torch.bfloat16
+    batch = len(shape)
+    qs, ns = zip(*shape)
+    pages = (max(ns) + page - 1) // page
+    table = torch.arange(batch * pages - 1, -1, -1, dtype=torch.int32).view(
+        batch, pages
+    )
+    starts = torch.tensor(list(accumulate(qs, initial=0)), dtype=torch.int32)
+    lens = torch.tensor(ns, dtype=torch.int32)
+    slots = []
+    for row, n in enumerate(ns):
+        pos = torch.arange(n)
+        slots.append(table[row, pos // page].long() * page + pos % page)
+    index = torch.cat(slots)
+    rng = torch.Generator().manual_seed(73)
+    x = torch.randn(sum(qs), heads, dim, dtype=dtype, generator=rng)
+    k, v = torch.randn(2, sum(ns), kv_heads, dim, dtype=dtype, generator=rng).unbind()
+    sched = cpu_attn_get_scheduler_metadata(
+        batch, heads, kv_heads, dim, lens, dtype, starts, True, -1, "rvv", True
+    )
+    if packed:
+        assert max(qs) == 1
+        end = torch.tensor(list(accumulate(ns))) - 1
+        rows = torch.cat(
+            (
+                x.flatten(1),
+                k[end].flatten(1),
+                v[end].flatten(1),
+                torch.zeros_like(x).flatten(1),
+            ),
+            dim=1,
+        )
+    cache = torch.empty(batch * pages, kv_heads, page, dim * 2, dtype=dtype)
+    kc, vc = cache.view(batch * pages, kv_heads, page * 2, dim).chunk(2, dim=2)
+
+    def run(padding_k: float, padding_v: float) -> torch.Tensor:
+        kc.fill_(padding_k)
+        vc.fill_(padding_v)
+        # Write mapped tokens only, including a slot on each partial final page.
+        cpu_attn_reshape_and_cache(k, v, kc, vc, index, "rvv", tiled_kv=tiled)
+        y = torch.full_like(x, torch.finfo(dtype).max)
+        if packed:
+            assert torch.ops._C.cpu_attn_rvv_decode_qkvg(
+                rows,
+                cache,
+                y.flatten(1),
+                index[end],
+                starts,
+                lens,
+                table,
+                sched,
+                dim**-0.5,
+                tiled,
+            )
+        else:
+            cpu_attention_with_kv_cache(
+                x,
+                kc,
+                vc,
+                y,
+                starts,
+                lens,
+                dim**-0.5,
+                True,
+                None,
+                -1,
+                table,
+                0.0,
+                sched,
+                None,
+                tiled_kv=tiled,
+            )
+        missing = kc.numel() - k.numel()
+        for buf, pad in ((kc, padding_k), (vc, padding_v)):
+            assert int((~torch.isfinite(buf)).sum()) == (missing if pad else 0)
+        assert not (y == torch.finfo(dtype).max).any()
+        return y
+
+    ref = run(0.0, 0.0)
+    assert torch.isfinite(ref).all()
+    nan = float("nan")
+    for kp, vp in ((nan, 0.0), (0.0, nan), (nan, nan), (float("inf"), float("-inf"))):
+        result = run(kp, vp)
+        assert torch.equal(ref, result), (
+            shape,
+            tiled,
+            packed,
+            kp,
+            vp,
+            int((~torch.isfinite(result)).sum()),
+        )
 
 
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_e4m3"])
