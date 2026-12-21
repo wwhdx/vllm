@@ -146,7 +146,8 @@ struct AttentionMetadata {
   ReductionWorkItemGroup* reduction_items_ptr;
   AttentionTaskSpan* task_spans_ptr;
   int32_t task_span_num;
-  char _padding_tail[60];
+  bool balanced_decode = false;
+  char _padding_tail[59];
 
   AttentionMetadata(ISA isa, int32_t workitem_group_num,
                     int32_t reduction_item_num, int32_t reduction_split_num,
@@ -482,7 +483,7 @@ class AttentionScheduler {
     const bool rvv_gqa = input.isa == ISA::RVV && input.head_dim == 256 &&
                          input.num_heads_q == 16 && input.num_heads_kv == 2 &&
                          input.elem_size == sizeof(c10::BFloat16) &&
-                         input.num_reqs > 0 && input.num_reqs <= 8 &&
+                         input.num_reqs > 0 && input.num_reqs <= 32 &&
                          sliding_window_size == -1 && causal &&
                          !is_dynamic_causal;
     const bool balance_decode = rvv_gqa && input.rvv_bf16_decode &&
@@ -554,6 +555,7 @@ class AttentionScheduler {
       std::vector<PartitionReduction> reductions;
       std::vector<int32_t> offsets;
       int32_t head_stride = 1;
+      bool balanced_decode = false;
     };
     const auto partition = [&]() {
       Partitions result;
@@ -612,14 +614,16 @@ class AttentionScheduler {
       // Rounding cumulative boundaries keeps equal requests aligned when
       // the number of spans divides evenly across them.
       const bool balance_tiles = single_token_gqa && balance_decode;
+      result.balanced_decode = balance_tiles;
       const int64_t tiles = total_kv_len / kv_len_alignment;
-      // With an odd team, a single wave leaves a worker idle. Use two
-      // waves only for long spans (at least 2K tokens per worker), where
-      // recovering that worker pays for the extra reductions.
+      // One request per worker avoids splits for equal lengths. Otherwise
+      // recover the last worker of an odd team only for long spans, where
+      // the extra reductions pay for themselves.
       const bool two_waves = balance_tiles &&
                              thread_num % input.num_heads_kv != 0 &&
-                             total_kv_len >= static_cast<int64_t>(thread_num) *
-                                                 4 * min_split_kv_len;
+                             (input.num_reqs == thread_num ||
+                              total_kv_len >= static_cast<int64_t>(thread_num) *
+                                                  4 * min_split_kv_len);
       const int32_t slots =
           balance_tiles
               ? std::min<int64_t>(tiles, two_waves
@@ -636,7 +640,7 @@ class AttentionScheduler {
 
       int32_t split_min_kv_len =
           balance_tiles ? kv_len_alignment : min_split_kv_len;
-      if (single_token_gqa && !balance_tiles &&
+      if (single_token_gqa && input.num_reqs <= 8 && !balance_tiles &&
           total_work_units <=
               static_cast<int64_t>(2) * thread_num * min_split_kv_len) {
         // Pick the smallest aligned chunk whose expanded work-item count fits
@@ -963,6 +967,7 @@ class AttentionScheduler {
     AttentionMetadata* metadata_ptr = new (metadata_tensor.data_ptr())
         AttentionMetadata(input.isa, workitems.size(), reduce_workitems.size(),
                           total_reduction_split_num, task_spans.size());
+    metadata_ptr->balanced_decode = partitions.balanced_decode;
     AttentionWorkItemGroup* workitem_groups_ptr =
         metadata_ptr->workitem_groups_ptr;
     ReductionWorkItemGroup* reduction_items_ptr =
@@ -1928,10 +1933,11 @@ class AttentionMainLoop {
     void* scratchpad_ptr =
         cpu_utils::ScratchPadManager::get_scratchpad_manager()
             ->get_data<void>();
-    // A small tiled GQA decode has independent heads but only a few KV
-    // reductions. Distribute those heads without changing the order of splits.
+    // The generic entry also runs prefill. Only adopt the decode policy
+    // when the scheduler verified a single query token for every request.
     const bool tiled_decode =
-        ISAType == ISA::RVV && input->tiled_kv && input->packed_decode;
+        ISAType == ISA::RVV && input->tiled_kv &&
+        (input->packed_decode || metadata.balanced_decode);
     constexpr int32_t heads_per_group = 8;
     int32_t reduction_shards = 1;
     if (tiled_decode && metadata.reduction_item_num > 0) {
