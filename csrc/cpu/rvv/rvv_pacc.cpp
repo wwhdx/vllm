@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <new>
 #include <omp.h>
@@ -15,12 +16,14 @@
 #include "pacc.h"
 #include "rvv_pacc_attention.h"
 #include "rvv_pacc_gdn.h"
+#include "rvv_pacc_check.hpp"
+#include "rvv_pacc_team.hpp"
 #include "rvv_pacc_moe.h"
 
 namespace {
 
 constexpr int kDevices = 4;
-constexpr int kWorkersPerDevice = 4;
+constexpr int kWorkersPerDevice = PaccMatrixTeam::size;
 constexpr int kExpertSlots = 3;
 constexpr int kTile = 64;
 constexpr int kExpertHidden = 2048;
@@ -247,6 +250,10 @@ class W2WeightCache {
 
 struct Devices {
   pacc* handles[kDevices] = {};
+  PaccMatrixTeam teams[kDevices];
+  // The opaque four-hart SDK kernel cannot remap its matrix workers.
+  int full_devices[kDevices] = {};
+  int full_count = 0;
   ExpertWorkspace slots[kExpertSlots];
   ExactW13Workspace w13_slots[2];
   ExactW13Workspace shared_w13_input;
@@ -280,6 +287,7 @@ struct StagedGemmMessage {
   alignas(PACC_DATA_ALIGN) int staged;
   const W2CachedPanelGroup* cached_weights = nullptr;
   bool compact_activation = false;
+  PaccMatrixTeam team{};
 };
 
 struct alignas(PACC_DATA_ALIGN) PipelinePanel {
@@ -295,6 +303,7 @@ struct W2PipelineMessage {
   alignas(PACC_DATA_ALIGN) int arrivals;
   int phase;
   PipelinePanel panels[2];
+  PaccMatrixTeam team{};
 };
 
 struct W2Tail {
@@ -312,6 +321,7 @@ struct W2BufferedMessage {
   alignas(PACC_DATA_ALIGN) int arrivals;
   int phase;
   PipelinePanel panels[2][2];
+  PaccMatrixTeam team{};
 };
 
 constexpr int kW2FixedPanel = 256;
@@ -473,7 +483,7 @@ __pacc_kernel__ void fp32_w2_pipeline_kernel(const pacc_u* worker, void* argumen
   auto* output = gemm.c;
   auto* fixed = static_cast<float*>(worker->sram);
   auto* stream = fixed + kW2FixedElements;
-  const int uid = worker->uid;
+  const int uid = message.team.rank[worker->uid];
   const bool fixed_a = message.activation_resident;
   const int outer = fixed_a ? gemm.rows : gemm.columns;
   const int inner = fixed_a ? gemm.columns : gemm.rows;
@@ -701,7 +711,7 @@ void w2_buffered_gemm(const pacc_u* worker, W2BufferedMessage& message) {
   const auto& gemm = message.gemm;
   auto* fixed = static_cast<float*>(worker->sram);
   auto* stream = fixed + kW2FixedElements;
-  const int uid = worker->uid;
+  const int uid = message.team.rank[worker->uid];
   const int lane = uid % kLanes;
   const int blocks = gemm.columns / kW2StreamPanel;
   for (int first = 0; first < gemm.rows; first += kW2FixedPanel) {
@@ -992,24 +1002,39 @@ void narrow(const float* input, __bf16* output, size_t elements) {
 void launch_gemm(const Devices& devices, const uint16_t* packed_x,
                  const uint16_t* weight, float* fp32, int m, int k, int n,
                  int row_parts) {
-  const int column_parts = kDevices / row_parts;
-  const int columns = n / column_parts;
+  const int count = devices.full_count;
+  if (count != kDevices) row_parts = 1;
+  const int column_parts = count / row_parts;
+  const int column_tiles = n / kTile;
   const int row_tiles = (m + kTile - 1) / kTile;
   MatrixMessage messages[kDevices];
   unsigned long tickets[kDevices];
-  for (int d = 0; d < kDevices; ++d) {
+  for (int d = 0; d < count; ++d) {
     const int panel = d / column_parts;
     const int first = kTile * (panel * row_tiles / row_parts);
     const int end = std::min(m, kTile * ((panel + 1) * row_tiles / row_parts));
-    const int col = columns * (d % column_parts);
-    messages[d] = {kBf16GemmCommand, kReady, d, end - first, columns, k, k, n, k,
-                   packed_x + size_t(first) * k, weight + size_t(col) * k,
+    const int id = devices.full_devices[d];
+    const int part = d % column_parts;
+    const int col = kTile * (column_tiles * part / column_parts);
+    const int columns =
+        kTile * (column_tiles * (part + 1) / column_parts) - col;
+    messages[d] = {kBf16GemmCommand,
+                   kReady,
+                   id,
+                   end - first,
+                   columns,
+                   k,
+                   k,
+                   n,
+                   k,
+                   packed_x + size_t(first) * k,
+                   weight + size_t(col) * k,
                    fp32 + size_t(first) * n + col};
-    tickets[d] = pacc_launch_kernel_nowait(devices.handles[d], gemm_kernel,
+    tickets[d] = pacc_launch_kernel_nowait(devices.handles[id], gemm_kernel,
                                            &messages[d]);
   }
-  for (int d = 0; d < kDevices; ++d) {
-    pacc_wait_kernel(devices.handles[d], tickets[d]);
+  for (int d = 0; d < count; ++d) {
+    pacc_wait_kernel(devices.handles[devices.full_devices[d]], tickets[d]);
   }
 }
 
@@ -1032,6 +1057,7 @@ struct alignas(PACC_DATA_ALIGN) PairedProjectionMessage {
   int stride;
   alignas(PACC_DATA_ALIGN) int arrivals;
   int phase;
+  PaccMatrixTeam team{};
 };
 
 // Keep even K rows in registers 0..3 and their partners in 4..7, so one
@@ -1196,7 +1222,7 @@ template <int Depth>
 void compute_paired_projection(const pacc_u* worker, PairedProjectionMessage& msg,
                                const PairedProjectionPanel& panel) {
   auto* local = static_cast<uint16_t*>(worker->sram);
-  const int uid = worker->uid;
+  const int uid = msg.team.rank[worker->uid];
   for (int first = 0; first < panel.rows; first += kProjectionRowPanel) {
     const int extent = std::min(panel.rows - first, kProjectionRowPanel);
     if (uid * kTile < extent) {
@@ -1206,8 +1232,8 @@ void compute_paired_projection(const pacc_u* worker, PairedProjectionMessage& ms
     w2_workers_barrier(msg);
 
     if (extent == kProjectionRowPanel) {
-      for (int col = uid * kTile; col < panel.columns;
-           col += kWorkersPerDevice * kTile) {
+      for (int col = uid * kTile; uid < msg.team.active && col < panel.columns;
+           col += msg.team.active * kTile) {
         const auto* b = panel.weight + size_t(col) * Depth;
         accumulate_paired_projection_four_rows<Depth>(local, b);
         auto* out = panel.output + size_t(first) * msg.stride + col;
@@ -1221,16 +1247,16 @@ void compute_paired_projection(const pacc_u* worker, PairedProjectionMessage& ms
       continue;
     }
 
-    // At most two remaining row tiles can share the same activation tiles
-    // across all four column workers. A three-tile tail uses two row groups.
+    // A tail of more than two tiles uses two row groups per column pair.
     const bool split_rows = extent > 2 * kTile;
-    const int tile_row = split_rows ? uid / 2 * 2 : 0;
-    const int row = first + tile_row * kTile;
-    const int first_col = (split_rows ? uid % 2 : uid) * 2 * kTile;
-    const int col_step = (split_rows ? 4 : 8) * kTile;
-    const auto* a = local + tile_row * (kTile * Depth);
-    const int rows = std::min(extent - tile_row * kTile, 2 * kTile);
-    for (int col = first_col; col < panel.columns; col += col_step) {
+    const int tasks = (panel.columns / (2 * kTile)) * (split_rows ? 2 : 1);
+    for (int task = uid; uid < msg.team.active && task < tasks;
+         task += msg.team.active) {
+      const int tile_row = split_rows ? (task % 2) * 2 : 0;
+      const int row = first + tile_row * kTile;
+      const int col = (split_rows ? task / 2 : task) * 2 * kTile;
+      const auto* a = local + tile_row * (kTile * Depth);
+      const int rows = std::min(extent - tile_row * kTile, 2 * kTile);
       const auto* b = panel.weight + size_t(col) * Depth;
       auto* out = panel.output + size_t(row) * msg.stride + col;
       if (rows > kTile) {
@@ -1276,6 +1302,7 @@ struct alignas(PACC_DATA_ALIGN) WideProjectionMessage {
   int first_col;
   alignas(PACC_DATA_ALIGN) int arrivals;
   int phase;
+  PaccMatrixTeam team{};
 };
 
 template <bool load>
@@ -1417,11 +1444,11 @@ __attribute__((always_inline)) inline void wide_multiply_row(
 __pacc_kernel__ void wide_projection_kernel(const pacc_u* worker, void* argument) {
   auto& job = *static_cast<WideProjectionMessage*>(argument);
   auto* sram = static_cast<uint16_t*>(worker->sram);
-  const int uid = worker->uid;
+  const int uid = job.team.rank[worker->uid];
   // Each worker owns one full tile. Compute it last in slice 0 and first
   // in slice 1 so its FP32 partial never leaves the matrix registers. Only
   // RVV staging and scalar barriers may run while mt0/4/8/12 are live.
-  constexpr int step = kWorkersPerDevice * kTile;
+  const int step = job.team.active * kTile;
   const int first = uid * kTile;
   auto* local_weight = sram + uid * kWideSliceWords;
   const auto* held = job.input + size_t(first) * kWideDepth;
@@ -1429,21 +1456,25 @@ __pacc_kernel__ void wide_projection_kernel(const pacc_u* worker, void* argument
     const auto* weight = job.weight + size_t(col + first) * kWideDepth;
     stage_paired_projection_input<2048>(local_weight, weight);
     w2_workers_barrier(job);
-    for (int row = first + step; row < job.rows; row += step) {
-      const auto* a = job.input + size_t(row) * kWideDepth;
-      wide_multiply_row<false>(job, a, sram, row, col,
-                               std::min(job.rows - row, kTile));
+    if (uid < job.team.active) {
+      for (int row = first + step; row < job.rows; row += step) {
+        const auto* a = job.input + size_t(row) * kWideDepth;
+        wide_multiply_row<false>(job, a, sram, row, col,
+                                 std::min(job.rows - row, kTile));
+      }
+      wide_multiply_row<false, true>(job, held, sram, first, col, kTile);
     }
-    wide_multiply_row<false, true>(job, held, sram, first, col, kTile);
     w2_workers_barrier(job);
     stage_paired_projection_input<2048>(local_weight, weight + kWideSliceWords);
     w2_workers_barrier(job);
-    wide_multiply_row<true, true>(job, held + kWideSliceWords, sram, first, col,
-                                  kTile);
-    for (int row = first + step; row < job.rows; row += step) {
-      const auto* a = job.input + size_t(row) * kWideDepth + kWideSliceWords;
-      wide_multiply_row<true>(job, a, sram, row, col,
-                              std::min(job.rows - row, kTile));
+    if (uid < job.team.active) {
+      wide_multiply_row<true, true>(job, held + kWideSliceWords, sram, first,
+                                    col, kTile);
+      for (int row = first + step; row < job.rows; row += step) {
+        const auto* a = job.input + size_t(row) * kWideDepth + kWideSliceWords;
+        wide_multiply_row<true>(job, a, sram, row, col,
+                                std::min(job.rows - row, kTile));
+      }
     }
     w2_workers_barrier(job);
   }
@@ -1463,6 +1494,7 @@ void launch_wide_projection(const Devices& devices, const uint16_t* packed_x,
     msg.partial = partial;
     msg.rows = rows;
     msg.first_col = column;
+    msg.team = devices.teams[d];
     tickets[d] = pacc_launch_kernel_nowait(devices.handles[d], wide_projection_kernel, &msg);
   }
   for (int d = 0; d < kDevices; ++d) pacc_wait_kernel(devices.handles[d], tickets[d]);
@@ -1474,7 +1506,7 @@ __pacc_kernel__ void w13_gemm_kernel(const pacc_u* worker, void* argument) {
   constexpr int kWeightTile = kExpertHidden * kTile;
   static_assert(kWeightTile == kWideSliceWords);
   static_assert(kWeightTile * sizeof(uint16_t) * kWorkersPerDevice == kDeviceSramBytes);
-  const int uid = worker->uid;
+  const int uid = message.team.rank[worker->uid];
   const int offset = uid * kWeightTile;
   auto* local = static_cast<uint16_t*>(worker->sram);
   stage_w13_weights(local + offset, static_cast<const uint16_t*>(gemm.b) + offset);
@@ -1483,7 +1515,9 @@ __pacc_kernel__ void w13_gemm_kernel(const pacc_u* worker, void* argument) {
 
   // Each hart handles whole row tiles and reuses each activation load across
   // the four weight tiles in SRAM. Write FP32 for the host SwiGLU.
-  for (int row = uid * kTile; row < gemm.rows; row += kWorkersPerDevice * kTile) {
+  if (uid >= message.team.active) return;
+  for (int row = uid * kTile; row < gemm.rows;
+       row += message.team.active * kTile) {
     const auto* input = static_cast<const uint16_t*>(gemm.a) + size_t(row) * kExpertHidden;
     auto* output = gemm.c + size_t(row) * gemm.n_stride;
     const int count = std::min(gemm.rows - row, kTile);
@@ -1616,7 +1650,7 @@ __pacc_kernel__ void w13_swiglu_kernel(const pacc_u* worker, void* argument) {
   constexpr int kWeightTile = kExpertHidden * kTile;
   static_assert(kWeightTile == kWideSliceWords);
   static_assert(kWeightTile * sizeof(uint16_t) * kWorkersPerDevice == kDeviceSramBytes);
-  const int uid = worker->uid;
+  const int uid = message.team.rank[worker->uid];
   auto* local = static_cast<uint16_t*>(worker->sram);
   // Keep the corresponding gate and up tiles adjacent in SRAM.
   const int column = (uid / 2) * kTile + (uid % 2) * kExpertIntermediate;
@@ -1639,7 +1673,9 @@ __pacc_kernel__ void w13_swiglu_kernel(const pacc_u* worker, void* argument) {
 
   // Consume the FP32 accumulator tiles while they are live and write the
   // K-major activation panels read by W2.
-  for (int row = uid * kTile; row < gemm.rows; row += kWorkersPerDevice * kTile) {
+  if (uid >= message.team.active) return;
+  for (int row = uid * kTile; row < gemm.rows;
+       row += message.team.active * kTile) {
     const auto* input = static_cast<const uint16_t*>(gemm.a) + size_t(row) * kExpertHidden;
     auto* output = gemm.c + size_t(row) * kExpertIntermediate;
     const int count = std::min(gemm.rows - row, kTile);
@@ -1660,11 +1696,12 @@ struct alignas(PACC_DATA_ALIGN) RouterProjectionMessage {
   int harts;
   alignas(PACC_DATA_ALIGN) int arrivals;
   int phase;
+  PaccMatrixTeam team{};
 };
 
 __pacc_kernel__ void router_projection_kernel(const pacc_u* worker, void* argument) {
   auto& msg = *static_cast<RouterProjectionMessage*>(argument);
-  const int uid = worker->uid;
+  const int uid = msg.team.rank[worker->uid];
   auto* local = static_cast<uint16_t*>(worker->sram);
   const int offset = uid * kWideSliceWords;
   const auto* weight = msg.weight + offset;
@@ -1701,8 +1738,14 @@ void launch_router_projection(const Devices& devices, const uint16_t* input,
   for (int d = 0; d < kDevices; ++d) {
     const int first = tiles * d / kDevices * kTile;
     const int last = std::min(rows, tiles * (d + 1) / kDevices * kTile);
-    messages[d] = {input + size_t(first) * kWideDepthPanel, weight,
-                   output + size_t(first) * columns, last - first, harts, 0, 0};
+    messages[d] = {input + size_t(first) * kWideDepthPanel,
+                   weight,
+                   output + size_t(first) * columns,
+                   last - first,
+                   std::min(harts, devices.teams[d].active),
+                   0,
+                   0,
+                   devices.teams[d]};
     tickets[d] =
         pacc_launch_kernel_nowait(devices.handles[d], router_projection_kernel, &messages[d]);
   }
@@ -1808,6 +1851,7 @@ void launch_paired_projection(const Devices& devices, const uint16_t* packed_x,
                 weight + size_t(col) * depth,
                 output + size_t(first) * n + col, end - first, columns};
     msg.stride = n;
+    msg.team = devices.teams[d];
     if (tail_rows) {
       const int tail_col = d * tail_columns;
       msg.tail = {packed_x + size_t(main_rows) * depth,
@@ -1838,6 +1882,7 @@ void submit_expert_w13(const Devices& devices, const uint16_t* packed_x,
   for (int d = 0; d < kDevices; ++d) {
     const int col = d * columns;
     auto& message = submission.messages[d];
+    message.team = devices.teams[d];
     message.compact_activation = compact;
     message.gemm = {kBf16GemmCommand, kReady, d, rows, kColumns, kExpertHidden,
                     kExpertHidden, kExpertGate, kExpertHidden, packed_x,
@@ -1879,6 +1924,7 @@ void launch_buffered_w2(const Devices& devices, const float* packed_x,
                         weight ? weight + col * kExpertIntermediate : nullptr,
                         output + static_cast<size_t>(first) * kExpertHidden + col};
     messages[d].cached_weights = cached ? cached + col / kW2CacheGroupColumns : nullptr;
+    messages[d].team = devices.teams[d];
     messages[d].compact_activation = compact;
     if (shared_tail) {
       const int tail_row = main_tiles * kTile;
@@ -1920,6 +1966,7 @@ void launch_vendor_w2(const Devices& devices, const float* packed_x,
                           packed_x + static_cast<size_t>(first) * kExpertIntermediate,
                           weight ? weight + col * kExpertIntermediate : nullptr,
                           output + static_cast<size_t>(first) * kExpertHidden + col};
+      messages[d].team = devices.teams[d];
       messages[d].activation_resident = fixed_a;
       messages[d].cached_weights = cached ? cached + col / kW2CacheGroupColumns : nullptr;
       tickets[d] = pacc_launch_kernel_nowait(devices.handles[d], fp32_w2_pipeline_kernel, &messages[d]);
@@ -1927,6 +1974,12 @@ void launch_vendor_w2(const Devices& devices, const float* packed_x,
     for (int d = 0; d < kDevices; ++d) {
       pacc_wait_kernel(devices.handles[d], tickets[d]);
     }
+    return;
+  }
+  // The SDK kernel assumes all four harts run matrix instructions.
+  // Use the two-compute-hart implementation for this narrow tail too.
+  if (devices.full_count != kDevices) {
+    launch_buffered_w2(devices, packed_x, weight, output, rows, 1, cached);
     return;
   }
   StagedGemmMessage messages[kDevices] = {};
@@ -2101,6 +2154,7 @@ struct alignas(PACC_DATA_ALIGN) Job {
   int dump_ready[2][2];
   int dump_consumed[2][2];
   int input_ready;
+  PaccMatrixTeam team{};
 };
 
 static inline uint16_t* weight_panel(uint16_t* sram, int panel) {
@@ -2217,7 +2271,7 @@ static inline void finish_panel(Job& job, uint16_t* sram, int panel, int half) {
 __pacc_kernel__ void project(const pacc_u* worker, void* argument) {
   auto& job = *static_cast<Job*>(argument);
   auto* sram = static_cast<uint16_t*>(worker->sram);
-  const int hart = worker->uid;
+  const int hart = job.team.rank[worker->uid];
   const int tiles = ((job.rows + 2 * kTile - 1) / (2 * kTile)) * kColumnTiles;
   unsigned long rounding;
   asm volatile("fsrmi %0, 0" : "=r"(rounding) :: "memory");
@@ -2352,8 +2406,17 @@ long run(Devices& devices, const rvv_pacc_expert_batch& batch, const uint8_t* el
       Job jobs[kDevices];
       unsigned long tickets[kDevices];
       for (int d = 0; d < kDevices; ++d) {
-        jobs[d] = {workspace.input, weight + d * kDeviceColumns * kExpertHidden,
-                   batch.gate_up + d * kDeviceColumns, expert.routes, expert.rows, {}, {}, {}, {}, 0};
+        jobs[d] = {workspace.input,
+                   weight + d * kDeviceColumns * kExpertHidden,
+                   batch.gate_up + d * kDeviceColumns,
+                   expert.routes,
+                   expert.rows,
+                   {},
+                   {},
+                   {},
+                   {},
+                   0,
+                   devices.teams[d]};
         tickets[d] = pacc_launch_kernel_nowait(devices.handles[d], project, &jobs[d]);
       }
       if (next.group < batch.groups) {
@@ -2609,6 +2672,31 @@ extern "C" int rvv_pacc_open(Devices** result) {
       return status;
     }
     __pacc_init_threadpool(d);
+    bool complete = false;
+    const unsigned failed = check_pacc_matrix(devices->handles[d], &complete);
+    if (!complete) {
+      std::fprintf(
+          stderr,
+          "PACC %d self-test incomplete, cannot use four-hart barriers.\n", d);
+      rvv_pacc_close(devices);
+      return -EIO;
+    }
+    devices->teams[d] = PaccMatrixTeam(failed);
+    if (!failed) {
+      devices->full_devices[devices->full_count++] = d;
+    } else {
+      std::fprintf(stderr,
+                   "PACC %d matrix self-test failed (physical hart mask 0x%x), "
+                   "excluding these harts from matrix work.\n",
+                   d, failed);
+    }
+    // Both W2 and exact W13 need two independent matrix ranks. At least
+    // one complete device is required for opaque SDK GEMMs.
+    if (devices->teams[d].active < 2 ||
+        (d == kDevices - 1 && !devices->full_count)) {
+      rvv_pacc_close(devices);
+      return -EIO;
+    }
   }
   *result = devices;
   return 0;
@@ -2620,8 +2708,8 @@ static int submit_attention(Devices* devices, const PaccAttentionRequest* reques
     devices->attention = create_pacc_attention_workspace();
     if (devices->attention == nullptr) return -ENOMEM;
   }
-  return submit_pacc_attention(*devices->attention, devices->handles, *request,
-                               tiled_kv);
+  return submit_pacc_attention(*devices->attention, devices->handles,
+                               devices->teams, *request, tiled_kv);
 }
 
 extern "C" int rvv_pacc_attention_submit(Devices* devices,

@@ -19,11 +19,12 @@
 
 #include "pacc.h"
 #include "rvv_kv_layout.hpp"
+#include "rvv_pacc_team.hpp"
 
 namespace {
 
 constexpr int Devices = 4;
-constexpr int Workers = 4;
+constexpr int Workers = PaccMatrixTeam::size;
 constexpr int Bank = 256 * 1024;
 constexpr int Width = 256;
 constexpr int Heads = 16;
@@ -68,6 +69,7 @@ struct alignas(64) Work {
   PvGate pv_gates[2];
   bool valid[Workers];
   bool tiled_kv;
+  PaccMatrixTeam team;
 };
 
 struct ComputeStorage {
@@ -1213,18 +1215,24 @@ void prepare_scores(ComputeStorage& scratch, SoftmaxState& state, Panel& panel,
 #undef MATRIX_BF16
 #undef MATRIX_END
 
+// A team with three matrix-capable harts keeps the two QK producers.
+// Rank 3 streams K and V using only vectors, and rank 2 accumulates both
+// PV groups. The ordinary path keeps the two independent PV pipelines.
+template <bool SharedPv>
 __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
   auto& job = *static_cast<Work*>(arg);
   const auto& attn = job.attention;
-  const int role = worker->uid;
+  const int role = job.team.rank[worker->uid];
   const int owner = role % 2;
   const bool pipeline = job.tiled_kv && attn.kv_tokens >= PipelineMinKvTokens;
   auto& pv_gate = job.pv_gates[owner];
   auto* sram = static_cast<unsigned char*>(worker->sram);
   auto& scratch = *reinterpret_cast<ComputeStorage*>(sram + owner * Bank);
-  auto& storage = *reinterpret_cast<Panel*>(sram + (2 + owner) * Bank);
-  const auto scores_for = [&](int index) {
-    return pipeline && index % 2 ? storage.alternate_score : scratch.score;
+  const auto scores_for = [&](int index, int group) {
+    if (pipeline && index % 2)
+      return reinterpret_cast<Panel*>(sram + (2 + group) * Bank)
+          ->alternate_score;
+    return reinterpret_cast<ComputeStorage*>(sram + group * Bank)->score;
   };
   bool valid = true;
   int ordinal = 0;
@@ -1242,7 +1250,7 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
     const int max_key =
         (block.position + block.tokens + SoftmaxKeys - 1) & -SoftmaxKeys;
     const int tiles = (block.tokens + TokensPerTile - 1) / TokensPerTile;
-    const int worker_tokens = ((tiles + 1) / 2) * TokensPerTile;
+    const int worker_tokens = (tiles + 1) / 2 * TokensPerTile;
     const int q_offset = owner * worker_tokens;
     const int q_tokens = std::clamp(block.tokens - q_offset, 0, worker_tokens);
     const int q0 = std::min(q_tokens, TokensPerTile) * Group;
@@ -1264,19 +1272,20 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
       const int keys = std::min(max_key - k, PanelKeys);
       const bool loader_owns_both = pipeline && k != 0 && rows == 2 * Tile;
       auto& panel = *reinterpret_cast<Panel*>(sram + (2 + ordinal % 2) * Bank);
-      auto* score = scores_for(ordinal);
+      auto* score = scores_for(ordinal, owner);
       auto& gate = job.gates[ordinal % 2];
       const int generation = (ordinal / 2) * 2;
       if (role >= 2) {
         // Preload the next panel before helping the paired core with current
         // PV.
-        for (int ahead = k == 0 ? 0 : 1; ahead <= 1; ++ahead) {
+        const bool loader = !SharedPv || role == 3;
+        for (int ahead = k == 0 ? 0 : 1; loader && ahead <= 1; ++ahead) {
           const int key_begin = k + ahead * PanelKeys;
           if (key_begin >= max_key) break;
           const int preparing = ordinal + ahead;
           auto& pack_gate = job.gates[preparing % 2];
-          // Both loaders and both score producers release a slot after
-          // their last use. Packing can overlap the next QK and softmax.
+          // All four harts release a slot after their last use. Packing
+          // can overlap the next QK and softmax.
           const int pack_generation = (preparing / 2) * Workers;
           while (__atomic_load_n(&pack_gate.consumed, __ATOMIC_ACQUIRE) !=
                  pack_generation) {
@@ -1287,12 +1296,13 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
           // Every block starts from key zero, and the cache is immutable for
           // the duration of this launch. Each loader validates new keys once.
           const bool check = !pipeline || key_begin + count > checked_keys;
-          if (role == 2) {
+          if (SharedPv || role == 2) {
             valid &= check ? pack_key<true>(attn, block, next_panel, key_begin,
                                             count, job.tiled_kv)
                            : pack_key<false>(attn, block, next_panel, key_begin,
                                              count, job.tiled_kv);
-          } else {
+          }
+          if (SharedPv || role == 3) {
             valid &= (check || !all_half)
                          ? pack_value<true>(attn, block, next_panel, key_begin,
                                             count, job.tiled_kv)
@@ -1301,38 +1311,51 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
             all_half &= next_panel.fp16;
           }
           checked_keys = std::max(checked_keys, key_begin + count);
-          __atomic_add_fetch(&pack_gate.packed, 1, __ATOMIC_ACQ_REL);
+          __atomic_add_fetch(&pack_gate.packed, SharedPv ? 2 : 1,
+                             __ATOMIC_ACQ_REL);
         }
-        if (q0 && k < position + q_tokens) {
-          while (__atomic_load_n(&pv_gate.ready, __ATOMIC_ACQUIRE) !=
-                 ordinal + 1) {
+        // Only full, 32-token-aligned blocks are assigned to shared PV.
+        // Their owner groups have the same size and last key panel.
+        const int groups = SharedPv ? (role == 2 ? 2 : 0) : 1;
+        for (int slot = 0; slot < groups && q0 && k < position + q_tokens;
+             ++slot) {
+          // Alternate the order to consume the retained half before any
+          // other group uses the matrix registers on the next iteration.
+          const int group = SharedPv ? ((k / PanelKeys + slot) % 2) : owner;
+          const bool keep =
+              slot + 1 == groups && k + PanelKeys < position + q_tokens;
+          auto& pv = job.pv_gates[group];
+          auto& target =
+              *reinterpret_cast<ComputeStorage*>(sram + group * Bank);
+          const auto* weights = scores_for(ordinal, group);
+          while (__atomic_load_n(&pv.ready, __ATOMIC_ACQUIRE) != ordinal + 1) {
           }
-          const int mask = panel.rescale_mask[owner];
-          const int local_keys = panel.pv_keys[owner];
+          const int mask = panel.rescale_mask[group];
+          const int local_keys = panel.pv_keys[group];
           if (matrix_panel(panel, k, mask, rows)) {
             const int first = retained < 0 ? 0 : retained;
             const int second = Width / 2 - first;
-            matrix_pv(scratch.partial + first, score,
+            matrix_pv(target.partial + first, weights,
                       panel.half_value + first * PanelKeys, local_keys,
                       retained < 0, true);
-            const bool last = k + PanelKeys >= position + q_tokens;
-            matrix_pv(scratch.partial + second, score,
+            const bool last = !keep;
+            matrix_pv(target.partial + second, weights,
                       panel.half_value + second * PanelKeys, local_keys, true,
                       last);
             retained = last ? -1 : second;
           } else {
             if (retained >= 0) {
               // A rescale or BF16 fallback consumes both halves from SRAM.
-              store_partial(scratch.partial + retained);
+              store_partial(target.partial + retained);
               retained = -1;
             }
             if (loader_owns_both)
-              pv_panel(scratch, score, panel, owner, k, local_keys, 0, rows, 0,
+              pv_panel(target, weights, panel, group, k, local_keys, 0, rows, 0,
                        mask, job.tiled_kv);
-            pv_panel(scratch, score, panel, owner, k, local_keys, 0, rows,
+            pv_panel(target, weights, panel, group, k, local_keys, 0, rows,
                      Width / 2, mask, job.tiled_kv);
           }
-          __atomic_store_n(&pv_gate.done, ordinal + 1, __ATOMIC_RELEASE);
+          __atomic_store_n(&pv.done, ordinal + 1, __ATOMIC_RELEASE);
         }
         __atomic_add_fetch(&gate.consumed, 1, __ATOMIC_ACQ_REL);
       } else {
@@ -1368,8 +1391,8 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
             }
             auto& next_panel =
                 *reinterpret_cast<Panel*>(sram + (2 + next % 2) * Bank);
-            prepare_scores(scratch, state, next_panel, scores_for(next), owner,
-                           position, q0, q1, next_key,
+            prepare_scores(scratch, state, next_panel, scores_for(next, owner),
+                           owner, position, q0, q1, next_key,
                            std::min(max_key - next_key, PanelKeys));
           }
           while (__atomic_load_n(&pv_gate.done, __ATOMIC_ACQUIRE) !=
@@ -1430,7 +1453,7 @@ void destroy_pacc_attention_workspace(PaccAttentionWorkspace* workspace) {
 }
 
 int submit_pacc_attention(PaccAttentionWorkspace& workspace,
-                          pacc* const* handles,
+                          pacc* const* handles, const PaccMatrixTeam* teams,
                           const PaccAttentionRequest& request, bool tiled_kv) {
   if (workspace.in_flight) return -EBUSY;
   // Devices independently write adjacent groups of heads. A shared
@@ -1457,6 +1480,37 @@ int submit_pacc_attention(PaccAttentionWorkspace& workspace,
                             request.kv_tokens >= PipelineMinKvTokens &&
                             blocks % 2 && tail >= 2 * TokensPerTile;
     int next = 0;
+    const bool degraded =
+        tiled_kv && request.kv_tokens >= PipelineMinKvTokens &&
+        std::any_of(teams, teams + Devices,
+                    [](const auto& t) { return t.active < Workers; });
+    int64_t load[Devices]{};
+    const auto enqueue = [&](QueryBlock block) {
+      if (!degraded) {
+        workspace.blocks[next++ % Devices].push_back(block);
+        return;
+      }
+      // Weight by causal panel count. A shared PV worker costs about
+      // 20% extra per dense panel and more on short, mostly masked blocks.
+      const int panels =
+          (block.position + block.tokens + PanelKeys - 1) / PanelKeys;
+      int best = -1;
+      int64_t finish = std::numeric_limits<int64_t>::max();
+      for (int d = 0; d < Devices; ++d) {
+        const bool shared = teams[d].active < Workers;
+        if (shared && (teams[d].active < 3 || block.tokens != TokensPerBlock))
+          continue;
+        const int cost = shared ? (panels <= 32 ? 13 : 12) : 10;
+        const int64_t finish_at = load[d] + int64_t(cost) * panels;
+        if (finish_at < finish) {
+          best = d;
+          finish = finish_at;
+        }
+      }
+      // Device initialization guarantees at least one complete team.
+      load[best] = finish;
+      workspace.blocks[best].push_back(block);
+    };
     for (int h = 0; h < Heads / Group; ++h) {
       // Start the second head two devices later so each device receives
       // one half tail across the two heads.
@@ -1466,13 +1520,10 @@ int submit_pacc_attention(PaccAttentionWorkspace& workspace,
         if (split_tail && q + rows == request.query_tokens) {
           const int first =
               (rows + TokensPerTile) / (2 * TokensPerTile) * TokensPerTile;
-          workspace.blocks[next++ % Devices].push_back(
-              {h, q, first, prefix + q});
-          workspace.blocks[next++ % Devices].push_back(
-              {h, q + first, rows - first, prefix + q + first});
+          enqueue({h, q, first, prefix + q});
+          enqueue({h, q + first, rows - first, prefix + q + first});
         } else {
-          workspace.blocks[next++ % Devices].push_back(
-              {h, q, rows, prefix + q});
+          enqueue({h, q, rows, prefix + q});
         }
       }
     }
@@ -1494,10 +1545,15 @@ int submit_pacc_attention(PaccAttentionWorkspace& workspace,
     job = {};
     job.attention = request;
     job.tiled_kv = tiled_kv;
+    job.team = teams[d];
     job.blocks = queue.data();
     job.count = static_cast<int>(queue.size());
-    workspace.tickets[d] =
-        pacc_launch_kernel_nowait(handles[d], attention_kernel, &job);
+    // Without the FP16 pipeline both PV workers only use vector math.
+    const bool shared = tiled_kv && request.kv_tokens >= PipelineMinKvTokens &&
+                        teams[d].active < Workers;
+    const auto kernel =
+        shared ? attention_kernel<true> : attention_kernel<false>;
+    workspace.tickets[d] = pacc_launch_kernel_nowait(handles[d], kernel, &job);
   }
   return 0;
 }

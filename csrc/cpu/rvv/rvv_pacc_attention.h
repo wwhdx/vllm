@@ -6,6 +6,7 @@
 #include <cstdint>
 
 struct pacc;
+struct PaccMatrixTeam;
 struct PaccAttentionWorkspace;
 
 // Kernel ABI for one contiguous suffix of a causal Qwen3.6 prefill.
@@ -28,6 +29,7 @@ PaccAttentionWorkspace* create_pacc_attention_workspace();
 void destroy_pacc_attention_workspace(PaccAttentionWorkspace* workspace);
 int submit_pacc_attention(PaccAttentionWorkspace& workspace,
                           pacc* const* handles,
+                          const PaccMatrixTeam* teams,
                           const PaccAttentionRequest& request, bool tiled_kv);
 int wait_pacc_attention(PaccAttentionWorkspace& workspace,
                         pacc* const* handles);
