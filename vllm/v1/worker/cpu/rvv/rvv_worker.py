@@ -7,6 +7,7 @@ import os
 from contextlib import nullcontext
 
 from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.rvv_defaults import RVVDefaults, rvv_enabled
 from vllm.utils.rvv_qwen36 import QWEN36
 
@@ -102,7 +103,6 @@ class RVVCPUWorker(RVVWorkerBase):
                     compact_down=compact_down,
                 )
                 runtime_hooks.enter_context(codec.prepare_weights())
-            runtime_hooks.enter_context(sampling_dispatch(self._rvv_calls))
             (
                 fused_moe_prefill,
                 retained_routed,
@@ -190,6 +190,9 @@ class RVVCPUWorker(RVVWorkerBase):
                 else nullcontext(),
             ):
                 super().load_model(load_dummy_weights=load_dummy_weights)
+            if not HAS_TRITON:
+                sampler = getattr(self.model_runner, "sampler", None)
+                runtime_hooks.enter_context(sampling_dispatch(sampler, self._rvv_calls))
             if blocked_state:
                 from vllm.v1.worker.cpu.model_states.mamba_hybrid import (
                     MambaHybridModelState,

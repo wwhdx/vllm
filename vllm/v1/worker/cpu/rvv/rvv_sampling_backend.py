@@ -3,10 +3,15 @@
 
 """Shorten top-k/top-p filtering for the RVV CPU worker."""
 
-from unittest.mock import patch
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.cpu.sampler import CPUSampler
 
 
 def small_top_k_top_p_cpu(logits, k, p, baseline):
@@ -58,18 +63,44 @@ def small_top_k_top_p_cpu(logits, k, p, baseline):
     return logits
 
 
-def sampling_dispatch(calls: dict[str, int]):
-    from vllm.v1.sample.ops import topk_topp_sampler
+@contextmanager
+def sampling_dispatch(
+    sampler: "CPUSampler | None", calls: dict[str, int]
+) -> Iterator[None]:
+    """Bind the RVV mask to a single standalone CPU sampler."""
+    from vllm.v1.sample.ops.topk_topp_sampler import (
+        apply_top_k_top_p,
+        apply_top_k_top_p_pytorch,
+    )
+    from vllm.v1.worker.cpu.sampler import CPUSampler, CPUWatermarkSampler
 
-    baseline = topk_topp_sampler.apply_top_k_top_p_pytorch
+    if (
+        sampler is None
+        or type(sampler) not in (CPUSampler, CPUWatermarkSampler)
+        or sampler.sampling_states.top_k_top_p_filter is not apply_top_k_top_p
+    ):
+        yield
+        return
 
-    def dispatch(logits, k, p, allow_cpu_sync=False):
-        if allow_cpu_sync:
-            result = small_top_k_top_p_cpu(logits, k, p, baseline)
+    states = sampler.sampling_states
+
+    def dispatch(
+        logits: torch.Tensor,
+        k: torch.Tensor | None,
+        p: torch.Tensor | None,
+        has_topp_only_rows: bool = True,
+    ) -> torch.Tensor:
+        if k is not None and p is not None:
+            result = small_top_k_top_p_cpu(logits, k, p, apply_top_k_top_p_pytorch)
             if result is not None:
                 key = "rvv_small_top_k_top_p"
                 calls[key] = calls.get(key, 0) + 1
                 return result
-        return baseline(logits, k, p, allow_cpu_sync)
+        return apply_top_k_top_p(logits, k, p, has_topp_only_rows)
 
-    return patch.object(topk_topp_sampler, "apply_top_k_top_p_pytorch", dispatch)
+    states.top_k_top_p_filter = dispatch
+    try:
+        yield
+    finally:
+        if states.top_k_top_p_filter is dispatch:
+            states.top_k_top_p_filter = apply_top_k_top_p

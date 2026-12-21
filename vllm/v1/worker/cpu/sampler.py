@@ -294,6 +294,9 @@ class CPUSamplingStates:
         self.max_num_reqs = max_num_reqs
         self.vocab_size = vocab_size
 
+        # Share one instance-local mask across direct, random and watermark paths.
+        self.top_k_top_p_filter = apply_top_k_top_p
+
         self.temperature = torch.zeros(max_num_reqs, dtype=torch.float32, device=device)
         self.temperature_np = self.temperature.numpy()
         self.top_k = torch.full(
@@ -402,7 +405,7 @@ class CPUSamplingStates:
         )
         if top_k is None and top_p is None:
             return logits
-        return apply_top_k_top_p(
+        return self.top_k_top_p_filter(
             logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
         )
 
@@ -799,7 +802,7 @@ class CPUSampler:
         assert not use_fused_sampler
 
         # TODO (fadara01): Add C++ fused ops for top-p / top-k sampling.
-        processed_logits = apply_top_k_top_p(
+        processed_logits = self.sampling_states.top_k_top_p_filter(
             processed_logits,
             top_k,
             top_p,
@@ -914,7 +917,7 @@ class CPUWatermarkSampler(CPUSampler):
                 use_fused_sampler,
             )
 
-        processed_logits = apply_top_k_top_p(
+        processed_logits = self.sampling_states.top_k_top_p_filter(
             processed_logits,
             top_k,
             top_p,
