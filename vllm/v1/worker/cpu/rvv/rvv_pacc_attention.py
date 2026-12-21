@@ -99,6 +99,17 @@ class PACCAttentionBackend:
         if self.cpu_share_for_kv is not None:
             self.cpu_share_for_kv.argtypes = [ctypes.c_int]
             self.cpu_share_for_kv.restype = ctypes.c_int
+        # A nonnegative result from this ABI includes a full-device
+        # launch. The old ABI used zero to indicate no recommendation.
+        self.plan_prefix = (
+            getattr(pacc.library, "rvv_pacc_attention_plan_prefix", None)
+            if tiled_kv
+            else None
+        )
+        if self.plan_prefix is not None:
+            self.plan_prefix.argtypes = [ctypes.c_int, ctypes.c_int]
+            self.plan_prefix.restype = ctypes.c_int
+        self.min_query = 64 if self.plan_prefix is not None else 512
         self.cpu_prefix = getattr(pacc.library, "rvv_pacc_attention_cpu_prefix", None)
         if self.cpu_prefix is not None:
             self.cpu_prefix.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -151,6 +162,29 @@ class PACCAttentionBackend:
         ):
             return None
 
+        if self.plan_prefix is not None:
+            hints = []
+            for i, (q, kv) in enumerate(zip(query_lengths, lengths)):
+                if (kv - q) % _KV_ALIGNMENT == 0:
+                    cut = self.plan_prefix(q, kv)
+                    if cut >= 0:
+                        hints.append((i, cut))
+            if not hints:
+                return None
+            schedule = self._hinted_schedule(metadata, offsets, lengths, hints)
+            if schedule is not None:
+                return schedule
+
+        return self._legacy_schedule(metadata, offsets, lengths, query_lengths)
+
+    def _legacy_schedule(
+        self,
+        metadata: CPUAttentionMetadata,
+        offsets: list[int],
+        lengths: list[int],
+        query_lengths: list[int],
+    ) -> PACCPrefillSchedule | None:
+        """Support older ABIs or CPU spans incompatible with the new plan."""
         work = [q * (2 * kv - q + 1) for q, kv in zip(query_lengths, lengths)]
         total_work = sum(work)
         eligible = [
@@ -160,8 +194,16 @@ class PACCAttentionBackend:
         ]
         if not eligible:
             return None
-        if len(eligible) > 1 or len(lengths) == 1:
-            schedule = self._hinted_schedule(metadata, offsets, lengths, eligible)
+        if (
+            self.tiled_kv
+            and self.cpu_prefix is not None
+            and self.plan_prefix is None
+            and (len(eligible) > 1 or len(lengths) == 1)
+        ):
+            hints = [
+                (i, self.cpu_prefix(query_lengths[i], lengths[i])) for i in eligible
+            ]
+            schedule = self._hinted_schedule(metadata, offsets, lengths, hints)
             if schedule is not None:
                 return schedule
 
@@ -228,7 +270,7 @@ class PACCAttentionBackend:
         metadata: CPUAttentionMetadata,
         offsets: list[int],
         lengths: list[int],
-        eligible: list[int],
+        hints: list[tuple[int, int]],
     ) -> PACCPrefillSchedule | None:
         """Each launch owns a device suffix and its neighboring CPU rows.
 
@@ -236,16 +278,15 @@ class PACCAttentionBackend:
         requests run on the CPU during the final launch. Validate the entire
         schedule before submitting any work.
         """
-        if not self.tiled_kv or self.cpu_prefix is None:
-            return None
         plans = []
         first = 0
-        for request in eligible:
+        for request, cut in hints:
             q = offsets[request + 1] - offsets[request]
-            cut = self.cpu_prefix(q, lengths[request])
-            if not (0 < cut < q and cut % _KV_ALIGNMENT == 0):
+            if not (0 <= cut < q and cut % _KV_ALIGNMENT == 0):
                 return None
-            stop = request + 1 if request != eligible[-1] else len(lengths)
+            if not cut and self.plan_prefix is None:
+                return None
+            stop = request + 1 if request != hints[-1][0] else len(lengths)
             plan = self._split(metadata, offsets, lengths, request, cut, first, stop)
             if plan is None:
                 return None
@@ -343,7 +384,8 @@ class PACCAttentionBackend:
     ) -> bool:
         num_requests = metadata.seq_lens.numel()
         if (
-            metadata.max_query_len < 512
+            metadata.max_query_len < self.min_query
+            or metadata.max_seq_len < 128
             or num_requests == 0
             or query.size(0) != metadata.num_actual_tokens
             or metadata.query_start_loc.numel() != num_requests + 1

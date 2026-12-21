@@ -80,8 +80,13 @@ class TestPrefillSplit(unittest.TestCase):
             patch.object(ops, "cpu_attn_get_scheduler_metadata", self.scheduler)
         )
 
-    def backend(self, prefix=None, tiled=True, supports_prefill=lambda _: True):
-        library = SimpleNamespace(rvv_pacc_attention_cpu_prefix=prefix)
+    def backend(
+        self, prefix=None, tiled=True, supports_prefill=lambda _: True, planner=None
+    ):
+        library = SimpleNamespace(
+            rvv_pacc_attention_cpu_prefix=prefix,
+            rvv_pacc_attention_plan_prefix=planner,
+        )
         return PACCAttentionBackend(
             SimpleNamespace(library=library), Mock(), Mock(), supports_prefill, tiled
         )
@@ -110,29 +115,76 @@ class TestPrefillSplit(unittest.TestCase):
                 self.assertEqual(plan.cpu_spans[0].seq_lens.tolist(), [kv - q + cut])
                 prefix.assert_called_once_with(q, kv)
 
+    def test_device_only(self):
+        planner = Mock(return_value=0)
+        backend = self.backend(planner=planner)
+        plan = backend._plan(self.metadata((512,), (0, 512)))
+        self.assertEqual(plan.queries, slice(0, 512))
+        self.assertEqual(plan.cpu_spans, ())
+        planner.assert_called_once_with(512, 512)
+        self.scheduler.assert_not_called()
+
+    def test_device_only_with_neighbors(self):
+        planner = Mock(side_effect=[-1, 0, 0, -1])
+        backend = self.backend(planner=planner)
+        first, last = backend._plan(
+            self.metadata((1, 128, 4096, 1), (0, 1, 129, 385, 386))
+        )
+        self.assertEqual(first.queries, slice(1, 129))
+        self.assertEqual(first.cpu_spans[0].queries, slice(0, 1))
+        self.assertEqual(last.queries, slice(129, 385))
+        self.assertEqual(last.cpu_spans[0].queries, slice(385, 386))
+
+    def test_new_plan_guards(self):
+        for cut in (-1, 1, 31, 128, 160):
+            backend = self.backend(planner=Mock(return_value=cut))
+            self.assertIsNone(backend._plan(self.metadata((128,), (0, 128))))
+        planner = Mock(return_value=0)
+        plain = self.backend(planner=planner, tiled=False)
+        self.assertIsNone(plain._plan(self.metadata((128,), (0, 128))))
+        tiled = self.backend(planner=planner)
+        self.assertIsNone(tiled._plan(self.metadata((129,), (0, 128))))
+        planner.assert_not_called()
+
     def test_bundled_prefix(self):
         path = Path(vllm.__file__).parent / "rvv_qwen36_pacc.so"
         if not path.exists():
             self.skipTest("Requires a wheel with the RVV PACC backend")
-        prefix = ctypes.CDLL(str(path)).rvv_pacc_attention_cpu_prefix
+        lib = ctypes.CDLL(str(path))
+        prefix = lib.rvv_pacc_attention_plan_prefix
         prefix.argtypes = [ctypes.c_int, ctypes.c_int]
         prefix.restype = ctypes.c_int
         for q, kv, cut in (
+            (1, 8193, -1),
+            (32, 4128, -1),
+            (64, 64, -1),
+            (64, 192, 0),
+            (127, 127, -1),
+            (128, 128, 0),
+            (256, 4096, 0),
             (511, 8191, 0),
-            (1023, 1023, 0),
-            (1025, 1024, 0),
-            (1024, 1024, 384),
-            (2048, 2048, 704),
-            (3456, 3456, 1216),
-            (3456, 6912, 576),
-            (3456, 8192, 512),
+            (128, 129, -1),
+            (1025, 1024, -1),
+            (512, 512, 128),
+            (640, 4096, 0),
+            (1024, 1024, 320),
+            (2048, 2048, 640),
+            (3456, 3456, 1152),
+            (3456, 6912, 512),
+            (3456, 31104, 384),
             (3456, 127872, 384),
             (3200, 131072, 384),
             (3200, 16384, 384),
             (1664, 32768, 192),
+            (2147483647, 2147483647, -1),
         ):
             with self.subTest(q=q, kv=kv):
                 self.assertEqual(prefix(q, kv), cut)
+        legacy = lib.rvv_pacc_attention_cpu_prefix
+        legacy.argtypes = [ctypes.c_int, ctypes.c_int]
+        legacy.restype = ctypes.c_int
+        self.assertEqual(legacy(1023, 1023), 0)
+        self.assertEqual(legacy(3456, 31104), 384)
 
     def test_legacy_or_invalid_hint(self):
         metadata = self.metadata()

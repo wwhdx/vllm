@@ -35,7 +35,7 @@ constexpr int SoftmaxKeys = 32;
 constexpr int ScoreStride = 2 * Tile;
 constexpr int TokensPerTile = Tile / Group;
 constexpr int TokensPerBlock = 4 * TokensPerTile;
-constexpr int PipelineMinKvTokens = 1024;
+constexpr int PipelineMinKvTokens = PanelKeys;
 constexpr float QueryScale = 1.0f / 16.0f;
 
 // In this range the scaled query and each single-step BF16 product are
@@ -1508,24 +1508,43 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
 // Measured causal work share for P870 alongside the four PACC devices.
 extern "C" int rvv_pacc_attention_cpu_share() { return 38; }
 
-// Only advertise this split to workers loading the FP16 PV library.
-extern "C" int rvv_pacc_attention_cpu_prefix(int query, int kv) {
-  if (kv < PipelineMinKvTokens || query < 512 || query > kv) return 0;
-  // For a prefix of x tokens following c cached tokens, causal work
-  // scales as x * (2*c + x). The host handles about 1/9 of the work.
-  // Budget two extra key panels per query for pipeline startup and drain.
+// Return -1 for a CPU-only request and zero for a device-only request.
+// Eligible suffixes must start on a KV tile boundary. Work estimates use
+// double throughout, even with INT_MAX input from a foreign caller.
+extern "C" int rvv_pacc_attention_plan_prefix(int query, int kv) {
+  constexpr int pair = 2 * TokensPerBlock;
+  if (query < pair || query > kv ||
+      kv > std::numeric_limits<int>::max() - PanelKeys ||
+      (kv - query) % SoftmaxKeys)
+    return -1;
   const double cached = kv - query;
-  const double work = query * (2 * cached + query + 2 * PanelKeys);
+  const double work = query * (2 * cached + query);
+  if (work < PipelineMinKvTokens * PipelineMinKvTokens) return -1;
+
+  // Short chunks cannot amortize a second host scheduler and its minimum
+  // query tile, especially when that tile must visit a long cached prefix.
+  if (query < 4 * PanelKeys ||
+      (cached >= 8 * PanelKeys && query < 6 * PanelKeys))
+    return 0;
+
+  // A prefix of x rows contributes x*(2*cached+x) causal work. The CPU
+  // handles roughly one ninth of the total. Short blocks need a margin
+  // for host startup. Round down unless both dimensions are long enough
+  // that a half-pair overshoot is small relative to the host work.
   const int target =
       static_cast<int>(std::sqrt(cached * cached + work / 9) - cached);
+  int bias = 0;
+  if (cached >= 32 * PanelKeys && query > 12 * PanelKeys) bias = pair / 2;
+  if (cached == 0 && query < 8 * PanelKeys) bias = -pair / 4;
+  const int offset = ((query - 1) / TokensPerBlock + 1) % 2 * TokensPerBlock;
+  return std::max(0, target + bias - offset) / pair * pair + offset;
+}
 
-  // Round the suffix to an even block count per KV head, including
-  // an incomplete final block. The CPU must leave an aligned prefix.
-  constexpr int pair = 2 * TokensPerBlock;
-  const int blocks = (query - 1) / TokensPerBlock + 1;
-  const int offset = (blocks % 2) * TokensPerBlock;
-  const int cut = (target + pair / 2 - offset) / pair * pair + offset;
-  return cut > 0 ? cut : pair;
+// Old workers interpret zero as a missing hint and cannot request a
+// device-only launch. Do not expand their eligibility via this symbol.
+extern "C" int rvv_pacc_attention_cpu_prefix(int query, int kv) {
+  if (query < 512 || kv < 1024) return 0;
+  return std::max(0, rvv_pacc_attention_plan_prefix(query, kv));
 }
 
 extern "C" int rvv_pacc_attention_cpu_share_for_kv(int kv_tokens) {
