@@ -83,7 +83,9 @@ static inline __attribute__((always_inline)) void packed_tile_rows(
   const long i3 = count > 3 ? (rows[3] / row_divisor) * k : i0;
   const long i4 = count > 4 ? (rows[4] / row_divisor) * k : i0;
   const long i5 = count > 5 ? (rows[5] / row_divisor) * k : i0;
-  float partial[count][tile * tile];
+  // Each EVB2 partial sum spans 16 FP32 columns. Keep loads and stores of that
+  // row within a single cache line.
+  _Alignas(64) float partial[count][tile * tile];
   for (long lane = 0; lane < accumulators; ++lane) {
     vfloat32m4_t a0 = zero, a1 = zero, a2 = zero, a3 = zero, a4 = zero,
                  a5 = zero;
@@ -160,6 +162,29 @@ static inline void packed_tile_with_output_order(
     const void* input, const void* weight, float* out, const int64_t* order,
     long begin, long end, long row_divisor, long k, long n, long col, long tile,
     size_t vl, enum packed_moe_dtype dtype, bool permuted, bool output_grouped) {
+#if defined(RVV_TARGET_EVB2)
+  // Specialize the full 16-column panels without changing the K-lane
+  // reduction or the output permutation for grouped experts.
+  if (permuted && tile == 16 && vl == 16) {
+    if (dtype == PACKED_MOE_FP32_TILE && k == 512 && row_divisor == 1) {
+      for (; end - begin >= 4; begin += 4) {
+        packed_tile_rows(input, weight, out, order + begin, 4, 1, 512, n, col,
+                         16, 16, PACKED_MOE_FP32_TILE, true,
+                         output_grouped ? begin : -1);
+      }
+    }
+    if (dtype == PACKED_MOE_BF16 && k == 2048) {
+      // Reserve five-row groups for the remainder modulo four. Splitting
+      // five rows into 4 + 1 would read the weight panel twice.
+      const long tail = 5 * ((end - begin) % 4);
+      for (; end - begin >= tail + 4; begin += 4) {
+        packed_tile_rows(input, weight, out, order + begin, 4, row_divisor,
+                         2048, n, col, 16, 16, PACKED_MOE_BF16, true,
+                         output_grouped ? begin : -1);
+      }
+    }
+  }
+#endif
   if (dtype == PACKED_MOE_FP32_TILE) {
     for (; end - begin >= 6; begin += 6) {
       packed_tile_rows(input, weight, out, order + begin, 6, row_divisor, k, n,
