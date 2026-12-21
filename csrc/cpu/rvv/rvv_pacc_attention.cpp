@@ -946,18 +946,91 @@ inline void store_partial(float* out) {
   asm volatile(MATRIX_BF16 "sf.vtdiscard\n" MATRIX_END ::: "memory");
 }
 
-void matrix_pv(float* out, const float* p, const _Float16* v, int keys,
-               bool load, bool store) {
-  if (load) {
-    // Reload only if this half was spilled to SRAM.
-    asm volatile(MATRIX_BF16
-                 "sf.vsettnt zero, %0, e32, w1\n"
-                 "sf.vtzero.t mt0\nsf.vtzero.t mt4\n"
-                 "sf.vtzero.t mt8\nsf.vtzero.t mt12\n" MATRIX_END ::"r"(Tile)
-                 : "vl", "vtype", "memory");
+// sf.vtzero clears only TM x TN. Set both dimensions explicitly even
+// after vector packing or a discard of the previous accumulator.
+inline void start_pv(float* out, bool zero) {
+  asm volatile(MATRIX_BF16
+               "sf.vsettnt zero, %0, e32, w1\nsf.vsettm zero, %0\n"
+               "sf.vtzero.t mt0\nsf.vtzero.t mt4\n"
+               "sf.vtzero.t mt8\nsf.vtzero.t mt12\n" MATRIX_END ::"r"(Tile)
+               : "vl", "vtype", "memory");
+  if (!zero) {
     move_pv<true>(out, 0);
     move_pv<true>(out + Tile * Width, 8L << 27);
   }
+}
+
+// Online softmax can change its maximum at a 32-key boundary. Rescale
+// the active rows in place before processing the corresponding slice.
+inline void scale_pv(const float* coeff, long first) {
+  long other = first + (4L << 27);
+  int rows = Tile;
+  asm volatile(MATRIX_BF16
+               "sf.vsettnt zero, %[edge], e32, w1\n"
+               "1:\n"
+               "flw ft0, 0(%[coeff])\n"
+               "sf.vtmv.v.t v0, %[first]\nsf.vtmv.v.t v8, %[other]\n"
+               "vfmul.vf v0, v0, ft0\nvfmul.vf v8, v8, ft0\n"
+               "sf.vtmv.t.v %[first], v0\nsf.vtmv.t.v %[other], v8\n"
+               "addi %[coeff], %[coeff], 4\n"
+               "addi %[first], %[first], 1\naddi %[other], %[other], 1\n"
+               "addi %[n], %[n], -1\nbnez %[n], 1b\n" MATRIX_END
+               : [coeff] "+&r"(coeff), [first] "+&r"(first),
+                 [other] "+&r"(other), [n] "+&r"(rows)
+               : [edge] "r"(Tile)
+               : "ft0", VREGS);
+}
+
+// Keep FP32 probabilities on the initial panel, on rescale, and when
+// V did not fit FP16. Widen V without losing any more bits. A one-step
+// XSfmm product rounds to FP32 before addition, unlike a vector FMA.
+template <typename Value>
+inline void pv_float(const float* p, const Value* v, int total, int mask,
+                     const float (*coeff)[ScoreStride]) {
+  static_assert(Tile == 64 && Width == 256 && ScoreStride == 128);
+  static_assert(sizeof(Value) == 2 && SoftmaxKeys % 2 == 0);
+  int start = 0;
+  while (start < total) {
+    if (mask & 1) {
+      const float* factors = coeff[start / SoftmaxKeys];
+      scale_pv(factors, 0);
+      scale_pv(factors + Tile, 8L << 27);
+    }
+    // Bundle consecutive slices up to the next change of scale.
+    int keys =
+        mask > 1 ? SoftmaxKeys * (1 + __builtin_ctz(mask >> 1)) : total - start;
+    start += keys;
+    mask >>= keys / SoftmaxKeys;
+    asm volatile(
+        ".option push\n.option arch,+xsfmm64t,+xsfmm32a32f\n"
+        "1:\n"
+        "vsetvli zero, %[vl], e16, m2, ta, ma\n"
+        "vl2re16.v v24, (%[v])\n"
+        "vl4re32.v v0, (%[p])\n"
+        "addi %[p], %[p], 512\naddi %[v], %[v], 256\n"
+        "vl2re16.v v26, (%[v])\n"
+        ".if %[fp16]\nvfwcvt.f.f.v v16, v24\n.else\nvfwcvtbf16.f.f.v v16, "
+        "v24\n.endif\n"
+        "vl4re32.v v4, (%[p])\n"
+        "addi %[p], %[p], 512\naddi %[v], %[v], 256\n"
+        ".if %[fp16]\nvfwcvt.f.f.v v20, v26\n.else\nvfwcvtbf16.f.f.v v20, "
+        "v26\n.endif\n"
+        "sf.vsettnt zero, %[tile], e32, w1\n"
+        "sf.vsettm zero, %[tile]\n"
+        "sf.vsettk zero, %[depth]\n"
+        "sf.mm.f.f mt0, v0, v16\nsf.mm.f.f mt4, v0, v18\n"
+        "sf.mm.f.f mt8, v2, v16\nsf.mm.f.f mt12, v2, v18\n"
+        "sf.mm.f.f mt0, v4, v20\nsf.mm.f.f mt4, v4, v22\n"
+        "sf.mm.f.f mt8, v6, v20\nsf.mm.f.f mt12, v6, v22\n"
+        "addi %[n], %[n], -2\nbnez %[n], 1b\n" MATRIX_END
+        : [p] "+&r"(p), [v] "+&r"(v), [n] "+&r"(keys)
+        : [tile] "r"(Tile), [depth] "r"(1),
+          [fp16] "i"(std::is_same_v<Value, _Float16>), [vl] "r"(2 * Tile)
+        : VREGS);
+  }
+}
+
+inline void pv_half(const float* p, const _Float16* v, int keys) {
   asm volatile(MATRIX_BF16
                "sf.vsettnt zero, %[tile], e16, w2\n"
                "sf.vsettm zero, %[tile]\nsf.vsettk zero, %[depth]\n"
@@ -972,14 +1045,28 @@ void matrix_pv(float* out, const float* p, const _Float16* v, int keys,
                : [p] "+&r"(p), [v] "+&r"(v), [n] "+&r"(keys)
                : [tile] "r"(Tile), [depth] "r"(2)
                : VREGS);
-  if (store) {
-    store_partial(out);
-  }
 }
 
-// This predicate must match for both the producer and the paired PV workers.
-bool matrix_panel(const Panel& panel, int first_key, int mask, int rows) {
+// The producer narrows the score buffer only for this exact case.
+bool half_scores(const Panel& panel, int first_key, int mask, int rows) {
   return panel.fp16 && first_key && !mask && rows == 2 * Tile;
+}
+
+void matrix_pv(float* out, const float* score, const Panel& panel, int group,
+               int first_key, int col, bool load, bool store) {
+  if (load) start_pv(out, first_key == 0);
+  const int mask = panel.rescale_mask[group];
+  const int keys = panel.pv_keys[group];
+  const int offset = col * PanelKeys;
+  if (half_scores(panel, first_key, mask, 2 * Tile)) {
+    pv_half(score, panel.half_value + offset, keys);
+  } else if (panel.fp16) {
+    pv_float(score, panel.half_value + offset, keys, mask,
+             panel.coefficient[group]);
+  } else {
+    pv_float(score, panel.value + offset, keys, mask, panel.coefficient[group]);
+  }
+  if (store) store_partial(out);
 }
 
 void pv_panel(ComputeStorage& scratch, const float* score, const Panel& panel,
@@ -1196,7 +1283,7 @@ void prepare_scores(ComputeStorage& scratch, SoftmaxState& state, Panel& panel,
     }
     local_keys += SoftmaxKeys;
   }
-  if (matrix_panel(panel, first_key, rescale_mask, rows)) {
+  if (half_scores(panel, first_key, rescale_mask, rows)) {
     // The FP32 denominator is already complete. Compress in place before
     // publishing the probabilities to the other worker. The running maximum
     // is updated for increases above 8, so exp(score - max) fits FP16.
@@ -1270,7 +1357,7 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
     }
     for (int k = 0; k < max_key; k += PanelKeys, ++ordinal) {
       const int keys = std::min(max_key - k, PanelKeys);
-      const bool loader_owns_both = pipeline && k != 0 && rows == 2 * Tile;
+      const bool loader_owns_both = pipeline && rows == 2 * Tile;
       auto& panel = *reinterpret_cast<Panel*>(sram + (2 + ordinal % 2) * Bank);
       auto* score = scores_for(ordinal, owner);
       auto& gate = job.gates[ordinal % 2];
@@ -1330,30 +1417,17 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
           const auto* weights = scores_for(ordinal, group);
           while (__atomic_load_n(&pv.ready, __ATOMIC_ACQUIRE) != ordinal + 1) {
           }
-          const int mask = panel.rescale_mask[group];
-          const int local_keys = panel.pv_keys[group];
-          if (matrix_panel(panel, k, mask, rows)) {
+          if (loader_owns_both) {
             const int first = retained < 0 ? 0 : retained;
             const int second = Width / 2 - first;
-            matrix_pv(target.partial + first, weights,
-                      panel.half_value + first * PanelKeys, local_keys,
+            matrix_pv(target.partial + first, weights, panel, group, k, first,
                       retained < 0, true);
-            const bool last = !keep;
-            matrix_pv(target.partial + second, weights,
-                      panel.half_value + second * PanelKeys, local_keys, true,
-                      last);
-            retained = last ? -1 : second;
+            matrix_pv(target.partial + second, weights, panel, group, k, second,
+                      true, !keep);
+            retained = keep ? second : -1;
           } else {
-            if (retained >= 0) {
-              // A rescale or BF16 fallback consumes both halves from SRAM.
-              store_partial(target.partial + retained);
-              retained = -1;
-            }
-            if (loader_owns_both)
-              pv_panel(target, weights, panel, group, k, local_keys, 0, rows, 0,
-                       mask, job.tiled_kv);
-            pv_panel(target, weights, panel, group, k, local_keys, 0, rows,
-                     Width / 2, mask, job.tiled_kv);
+            pv_panel(target, weights, panel, group, k, panel.pv_keys[group], 0,
+                     rows, Width / 2, panel.rescale_mask[group], job.tiled_kv);
           }
           __atomic_store_n(&pv.done, ordinal + 1, __ATOMIC_RELEASE);
         }
@@ -1370,8 +1444,7 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
           }
           __atomic_store_n(&pv_gate.ready, ordinal + 1, __ATOMIC_RELEASE);
           // A dense worker can carry either half in matrix registers.
-          // It owns both halves until the end of this query block, including
-          // panels that temporarily fall back to vector PV.
+          // Only partial blocks and non-pipelined jobs split vector PV.
           if (!loader_owns_both) {
             pv_panel(scratch, score, panel, owner, k, panel.pv_keys[owner], 0,
                      rows, 0, panel.rescale_mask[owner], job.tiled_kv);
