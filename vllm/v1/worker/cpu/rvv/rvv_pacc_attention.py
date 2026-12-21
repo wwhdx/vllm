@@ -68,6 +68,9 @@ class PACCPrefillPlan:
     cpu_spans: tuple[_CPUAttentionSpan, ...]
 
 
+PACCPrefillSchedule = PACCPrefillPlan | tuple[PACCPrefillPlan, ...]
+
+
 class PACCAttentionBackend:
     def __init__(
         self,
@@ -133,12 +136,14 @@ class PACCAttentionBackend:
         wait.argtypes = [ctypes.c_void_p]
         wait.restype = ctypes.c_int
 
-    def _plan(self, metadata: CPUAttentionMetadata) -> PACCPrefillPlan | None:
+    def _plan(self, metadata: CPUAttentionMetadata) -> PACCPrefillSchedule | None:
         offsets = metadata.query_start_loc.tolist()
         lengths = metadata.seq_lens.tolist()
         query_lengths = [end - start for start, end in pairwise(offsets)]
         if (
-            offsets[0] != 0
+            len(offsets) != len(lengths) + 1
+            or not lengths
+            or offsets[0] != 0
             or offsets[-1] != metadata.num_actual_tokens
             or any(q <= 0 or kv < q for q, kv in zip(query_lengths, lengths))
             or metadata.scheduler_metadata is None
@@ -148,25 +153,24 @@ class PACCAttentionBackend:
 
         work = [q * (2 * kv - q + 1) for q, kv in zip(query_lengths, lengths)]
         total_work = sum(work)
+        eligible = [
+            i
+            for i, (q, kv) in enumerate(zip(query_lengths, lengths))
+            if (kv - q) % _KV_ALIGNMENT == 0 and q >= 512 and work[i] >= 1024 * 1025
+        ]
+        if not eligible:
+            return None
+        if len(eligible) > 1 or len(lengths) == 1:
+            schedule = self._hinted_schedule(metadata, offsets, lengths, eligible)
+            if schedule is not None:
+                return schedule
+
+        # Old libraries or incompatible CPU spans keep the single launch.
         candidates = []
-        # A device launch can process the suffix of one request. Prefer the
-        # shortest estimated CPU/device critical path across eligible requests.
-        for request in reversed(range(len(lengths))):
+        for request in reversed(eligible):
             query_tokens = query_lengths[request]
             kv_tokens = lengths[request]
             cached_tokens = kv_tokens - query_tokens
-            if (
-                cached_tokens % _KV_ALIGNMENT
-                or query_tokens < 512
-                or work[request] < 1024 * 1025
-            ):
-                continue
-            if self.tiled_kv and self.cpu_prefix is not None and len(lengths) == 1:
-                prefix = self.cpu_prefix(query_tokens, kv_tokens)
-                if 0 < prefix < query_tokens and prefix % _KV_ALIGNMENT == 0:
-                    plan = self._split(metadata, offsets, lengths, request, prefix)
-                    if plan is not None:
-                        return plan
             use_packed_split = (
                 0 < self.packed_query_share < _WORK_SHARE_SCALE
                 and len(lengths) == 1
@@ -219,6 +223,36 @@ class PACCAttentionBackend:
                 return plan
         return None
 
+    def _hinted_schedule(
+        self,
+        metadata: CPUAttentionMetadata,
+        offsets: list[int],
+        lengths: list[int],
+        eligible: list[int],
+    ) -> PACCPrefillSchedule | None:
+        """Each launch owns a device suffix and its neighboring CPU rows.
+
+        Keep short requests with the next eligible request. Any trailing
+        requests run on the CPU during the final launch. Validate the entire
+        schedule before submitting any work.
+        """
+        if not self.tiled_kv or self.cpu_prefix is None:
+            return None
+        plans = []
+        first = 0
+        for request in eligible:
+            q = offsets[request + 1] - offsets[request]
+            cut = self.cpu_prefix(q, lengths[request])
+            if not (0 < cut < q and cut % _KV_ALIGNMENT == 0):
+                return None
+            stop = request + 1 if request != eligible[-1] else len(lengths)
+            plan = self._split(metadata, offsets, lengths, request, cut, first, stop)
+            if plan is None:
+                return None
+            plans.append(plan)
+            first = stop
+        return plans[0] if len(plans) == 1 else tuple(plans)
+
     def _split(
         self,
         metadata: CPUAttentionMetadata,
@@ -226,34 +260,39 @@ class PACCAttentionBackend:
         lengths: list[int],
         request: int,
         cut: int,
+        first: int = 0,
+        stop: int | None = None,
     ) -> PACCPrefillPlan | None:
+        if stop is None:
+            stop = len(lengths)
+        start = offsets[first]
         end = offsets[request + 1]
         begin = offsets[request] + cut
         cpu_spans = []
-        if begin:
+        if begin > start:
             prefix_end = request + int(cut > 0)
-            prefix_offsets = offsets[: prefix_end + 1]
-            prefix_offsets[-1] = begin
-            prefix_lengths = lengths[:prefix_end]
+            prefix_offsets = [x - start for x in offsets[first : prefix_end + 1]]
+            prefix_offsets[-1] = begin - start
+            prefix_lengths = lengths[first:prefix_end]
             if cut:
                 prefix_lengths[-1] -= end - begin
             cpu_spans.append(
                 self._cpu_span(
                     metadata,
-                    slice(0, begin),
-                    slice(0, prefix_end),
+                    slice(start, begin),
+                    slice(first, prefix_end),
                     prefix_offsets,
                     prefix_lengths,
                 )
             )
-        if end < offsets[-1]:
+        if end < offsets[stop]:
             cpu_spans.append(
                 self._cpu_span(
                     metadata,
-                    slice(end, offsets[-1]),
-                    slice(request + 1, None),
-                    [offset - end for offset in offsets[request + 1 :]],
-                    lengths[request + 1 :],
+                    slice(end, offsets[stop]),
+                    slice(request + 1, stop),
+                    [offset - end for offset in offsets[request + 1 : stop + 1]],
+                    lengths[request + 1 : stop],
                 )
             )
         if not all(self.supports_prefill(span.scheduler) for span in cpu_spans):
@@ -272,6 +311,9 @@ class PACCAttentionBackend:
     ) -> _CPUAttentionSpan:
         cpu_offsets = metadata.query_start_loc.new_tensor(offsets)
         seq_lens = metadata.seq_lens.new_tensor(lengths)
+        # Mixed batches can leave a short CPU-only tail. Splitting that
+        # tail introduces reduction items, rejecting the entire PACC plan.
+        split_kv = envs.VLLM_CPU_ATTN_SPLIT_KV and len(metadata.seq_lens) == 1
         scheduler = ops.cpu_attn_get_scheduler_metadata(
             num_reqs=len(lengths),
             num_heads=16,
@@ -283,7 +325,7 @@ class PACCAttentionBackend:
             causal=True,
             sliding_window_size=-1,
             isa="rvv",
-            enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+            enable_kv_split=split_kv,
             dynamic_causal=None,
             kv_cache_dtype="auto",
         )
@@ -322,13 +364,34 @@ class PACCAttentionBackend:
             or metadata.block_table.stride(1) != 1
         ):
             return False
-        plan = metadata.pacc_prefill_plan
-        if plan is None:
-            plan = self._plan(metadata)
-            if plan is None:
+        schedule = metadata.pacc_prefill_plan
+        if schedule is None:
+            schedule = self._plan(metadata)
+            if schedule is None:
                 return False
-            metadata.pacc_prefill_plan = plan
+            metadata.pacc_prefill_plan = schedule
 
+        plans = schedule if isinstance(schedule, tuple) else (schedule,)
+        with self.pacc.lock:
+            for plan in plans:
+                if not self._run_plan(plan, query, key, value, output, metadata):
+                    return False
+        calls = self.pacc.calls
+        calls["pacc_hybrid_attention"] = calls.get("pacc_hybrid_attention", 0) + len(
+            plans
+        )
+        return True
+
+    def _run_plan(
+        self,
+        plan: PACCPrefillPlan,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        metadata: CPUAttentionMetadata,
+    ) -> bool:
+        # A successful submit owns the shared device workspace until wait.
         request = _AttentionRequest(
             query[plan.queries].data_ptr(),
             key.data_ptr(),
@@ -343,35 +406,30 @@ class PACCAttentionBackend:
             plan.kv_tokens,
             key.size(2),
         )
-        with self.pacc.lock:
-            if self.submit(self.pacc.devices, ctypes.byref(request)) != 0:
-                return False
-            try:
-                for span in plan.cpu_spans:
-                    ops.cpu_attention_with_kv_cache(
-                        query=query[span.queries],
-                        key_cache=key,
-                        value_cache=value,
-                        output=output[span.queries],
-                        query_start_loc=span.offsets,
-                        seq_lens=span.seq_lens,
-                        scale=_QUERY_SCALE,
-                        causal=True,
-                        alibi_slopes=None,
-                        sliding_window=-1,
-                        block_table=span.pages,
-                        softcap=0,
-                        scheduler_metadata=span.scheduler,
-                        s_aux=None,
-                        tiled_kv=self.tiled_kv,
-                    )
-            finally:
-                status = self.wait(self.pacc.devices)
-        if status != 0:
+        if self.submit(self.pacc.devices, ctypes.byref(request)) != 0:
             return False
-        calls = self.pacc.calls
-        calls["pacc_hybrid_attention"] = calls.get("pacc_hybrid_attention", 0) + 1
-        return True
+        try:
+            for span in plan.cpu_spans:
+                ops.cpu_attention_with_kv_cache(
+                    query=query[span.queries],
+                    key_cache=key,
+                    value_cache=value,
+                    output=output[span.queries],
+                    query_start_loc=span.offsets,
+                    seq_lens=span.seq_lens,
+                    scale=_QUERY_SCALE,
+                    causal=True,
+                    alibi_slopes=None,
+                    sliding_window=-1,
+                    block_table=span.pages,
+                    softcap=0,
+                    scheduler_metadata=span.scheduler,
+                    s_aux=None,
+                    tiled_kv=self.tiled_kv,
+                )
+        finally:
+            status = self.wait(self.pacc.devices)
+        return status == 0
 
 
 def _tiled_kv_submit(cpu_ops, library, *, kv_transfer: bool, dtype: torch.dtype):

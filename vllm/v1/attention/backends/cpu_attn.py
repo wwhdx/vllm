@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
     from vllm.v1.worker.cpu.rvv.rvv_pacc_attention import (
         PACCAttentionBackend,
-        PACCPrefillPlan,
+        PACCPrefillSchedule,
     )
 
 import torch
@@ -138,7 +138,7 @@ class CPUAttentionMetadata:
     sdpa_start_loc: torch.Tensor | None = None
 
     encoder_cache: torch.Tensor | None = None
-    pacc_prefill_plan: "PACCPrefillPlan | None" = None
+    pacc_prefill_plan: "PACCPrefillSchedule | None" = None
     rvv_final_kv_only: bool = False
     rvv_final_moe_rows: torch.Tensor | None = None
     rvv_final_moe_reqs: torch.Tensor | None = None
@@ -346,7 +346,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         self.attn_type = attn_type
-        self.pacc_prefill: "PACCAttentionBackend | None" = None
+        self.pacc_prefill: PACCAttentionBackend | None = None
         self.tiled_kv = False
 
         self.sinks = sinks

@@ -4,6 +4,7 @@
 import ctypes
 import unittest
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -74,10 +75,9 @@ class TestTiledKVLayout(unittest.TestCase):
 class TestPrefillSplit(unittest.TestCase):
     def setUp(self):
         # The RVV scheduler op is unavailable on non-RISC-V test hosts.
+        self.scheduler = Mock(return_value=torch.ones(1))
         self.enterContext(
-            patch.object(
-                ops, "cpu_attn_get_scheduler_metadata", return_value=torch.ones(1)
-            )
+            patch.object(ops, "cpu_attn_get_scheduler_metadata", self.scheduler)
         )
 
     def backend(self, prefix=None, tiled=True, supports_prefill=lambda _: True):
@@ -92,7 +92,7 @@ class TestPrefillSplit(unittest.TestCase):
             query_start_loc=torch.tensor(offsets),
             seq_lens=torch.tensor(lengths),
             num_actual_tokens=offsets[-1],
-            max_query_len=offsets[1],
+            max_query_len=max(b - a for a, b in zip(offsets, offsets[1:])),
             max_seq_len=max(lengths),
             block_table=torch.zeros((len(lengths), 114), dtype=torch.int32),
             slot_mapping=torch.arange(offsets[-1]),
@@ -118,12 +118,18 @@ class TestPrefillSplit(unittest.TestCase):
         prefix.argtypes = [ctypes.c_int, ctypes.c_int]
         prefix.restype = ctypes.c_int
         for q, kv, cut in (
-            (3456, 6912, 0),
-            (3456, 8192, 384),
+            (511, 8191, 0),
+            (1023, 1023, 0),
+            (1025, 1024, 0),
+            (1024, 1024, 384),
+            (2048, 2048, 704),
+            (3456, 3456, 1216),
+            (3456, 6912, 576),
+            (3456, 8192, 512),
             (3456, 127872, 384),
             (3200, 131072, 384),
-            (3200, 16384, 0),
-            (1664, 32768, 0),
+            (3200, 16384, 384),
+            (1664, 32768, 192),
         ):
             with self.subTest(q=q, kv=kv):
                 self.assertEqual(prefix(q, kv), cut)
@@ -141,6 +147,109 @@ class TestPrefillSplit(unittest.TestCase):
             supports_prefill=Mock(side_effect=[True, False, True]),
         )
         self.assertEqual(backend._plan(metadata).queries, legacy)
+
+    def test_multiple_suffixes_with_short_neighbors(self):
+        metadata = self.metadata(
+            (4097, 2048, 17, 16384, 1025), (0, 1, 2049, 2066, 3346, 3347)
+        )
+        prefix = Mock(side_effect=[704, 128])
+        with patch("vllm.envs.VLLM_CPU_ATTN_SPLIT_KV", True):
+            a, b = self.backend(prefix)._plan(metadata)
+        self.assertEqual((a.request, a.queries), (1, slice(705, 2049)))
+        self.assertEqual((b.request, b.queries), (3, slice(2194, 3346)))
+        self.assertEqual(
+            [c.args for c in prefix.call_args_list], [(2048, 2048), (1280, 16384)]
+        )
+        spans = (*a.cpu_spans, *b.cpu_spans)
+        self.assertEqual(len(spans), 3)
+        for span, rows, first, offsets, lengths in (
+            (spans[0], slice(0, 705), 0, [0, 1, 705], [4097, 704]),
+            (spans[1], slice(2049, 2194), 2, [0, 17, 145], [17, 15232]),
+            (spans[2], slice(3346, 3347), 4, [0, 1], [1025]),
+        ):
+            self.assertEqual(span.queries, rows)
+            self.assertEqual(span.offsets.tolist(), offsets)
+            self.assertEqual(span.seq_lens.tolist(), lengths)
+            self.assertEqual(span.pages.shape[0], len(lengths))
+            self.assertEqual(
+                span.pages.data_ptr(), metadata.block_table[first].data_ptr()
+            )
+        for call in self.scheduler.call_args_list:
+            self.assertFalse(call.kwargs["enable_kv_split"])
+
+    def test_unusable_batch_hint_keeps_single_launch(self):
+        metadata = self.metadata((2048, 2048), (0, 2048, 4096))
+        for prefix, supports in (
+            (Mock(side_effect=[704, 7]), lambda _: True),
+            (Mock(return_value=704), Mock(side_effect=[True, True, False, True])),
+        ):
+            backend = self.backend(prefix, supports_prefill=supports)
+            backend.cpu_share = 38
+            plan = backend._plan(metadata)
+            self.assertEqual(len(plan.cpu_spans), 1)
+            self.assertEqual(plan.queries, slice(2048, 4096))
+            self.assertEqual(plan.cpu_spans[0].queries, slice(0, 2048))
+
+    def test_invalid_metadata(self):
+        for lengths, offsets in (
+            ((1024,), (0, 1024, 2048)),
+            ((1024, 1024), (0, 1024)),
+            ((1024,), (0, 1025)),
+            ((1024,), (1, 1024)),
+            ((1024, 1024), (0, 1024, 1024)),
+        ):
+            self.assertIsNone(self.backend()._plan(self.metadata(lengths, offsets)))
+
+    def test_launch_order_and_cleanup(self):
+        q = torch.empty(2048, 16, 256, dtype=torch.bfloat16)
+        key = torch.empty(2, 2, 1024, 256, dtype=q.dtype)
+        for fail, order in (
+            ("", "scwscw"),
+            ("submit", "scws"),
+            ("wait", "scw"),
+            ("cpu", "scwscw"),
+        ):
+            with self.subTest(fail=fail):
+                self._check_launch_order(q, key, fail, order)
+
+    def _check_launch_order(self, q, key, fail, order):
+        metadata = self.metadata((1024, 1024), (0, 1024, 2048))
+        backend = self.backend(Mock(return_value=384))
+        backend.pacc.lock = Lock()
+        backend.pacc.devices = 0
+        backend.pacc.calls = {}
+        events: list[str] = []
+
+        def submit(devices, request):
+            self.assertTrue(backend.pacc.lock.locked())
+            index = events.count("s")
+            self.assertEqual(request._obj.query, q[index * 1024 + 384].data_ptr())
+            self.assertEqual(request._obj.pages, metadata.block_table[index].data_ptr())
+            events.append("s")
+            return int(fail == "submit" and index == 1)
+
+        def cpu(**kwargs):
+            events.append("c")
+            if fail == "cpu" and events.count("c") == 2:
+                raise ValueError("CPU span failed")
+
+        def wait(devices):
+            events.append("w")
+            return int(fail == "wait")
+
+        backend.submit, backend.wait = submit, wait
+        args = q, key, key, torch.empty_like(q), metadata
+        with patch.object(ops, "cpu_attention_with_kv_cache", side_effect=cpu):
+            if fail == "cpu":
+                with self.assertRaisesRegex(ValueError, "CPU span failed"):
+                    backend.run(*args)
+            else:
+                self.assertEqual(backend.run(*args), not fail)
+        self.assertFalse(backend.pacc.lock.locked())
+        self.assertEqual("".join(events), order)
+        self.assertEqual(
+            backend.pacc.calls, {} if fail else {"pacc_hybrid_attention": 2}
+        )
 
     def test_ordinary_or_mixed_batch(self):
         prefix = Mock(return_value=832)

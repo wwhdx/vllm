@@ -35,7 +35,7 @@ constexpr int SoftmaxKeys = 32;
 constexpr int ScoreStride = 2 * Tile;
 constexpr int TokensPerTile = Tile / Group;
 constexpr int TokensPerBlock = 4 * TokensPerTile;
-constexpr int PipelineMinKvTokens = 8192;
+constexpr int PipelineMinKvTokens = 1024;
 constexpr float QueryScale = 1.0f / 16.0f;
 
 // In this range the scaled query and each single-step BF16 product are
@@ -1419,17 +1419,26 @@ extern "C" int rvv_pacc_attention_cpu_share() { return 38; }
 
 // Only advertise this split to workers loading the FP16 PV library.
 extern "C" int rvv_pacc_attention_cpu_prefix(int query, int kv) {
-  if (kv < PipelineMinKvTokens) return 0;
-  // Balance dual-K QK and register-resident PV against the P870 prefix.
-  // Leave an even number of 32-token blocks per KV head on the devices.
-  // Three 1152-token pages per step, with 3200 tokens in the 128K tail.
-  if (query == 3456) return 384;
-  if (query == 3200 && kv == 131072) return 384;
-  return 0;
+  if (kv < PipelineMinKvTokens || query < 512 || query > kv) return 0;
+  // For a prefix of x tokens following c cached tokens, causal work
+  // scales as x * (2*c + x). The host handles about 1/9 of the work.
+  // Budget two extra key panels per query for pipeline startup and drain.
+  const double cached = kv - query;
+  const double work = query * (2 * cached + query + 2 * PanelKeys);
+  const int target =
+      static_cast<int>(std::sqrt(cached * cached + work / 9) - cached);
+
+  // Round the suffix to an even block count per KV head, including
+  // an incomplete final block. The CPU must leave an aligned prefix.
+  constexpr int pair = 2 * TokensPerBlock;
+  const int blocks = (query - 1) / TokensPerBlock + 1;
+  const int offset = (blocks % 2) * TokensPerBlock;
+  const int cut = (target + pair / 2 - offset) / pair * pair + offset;
+  return cut > 0 ? cut : pair;
 }
 
 extern "C" int rvv_pacc_attention_cpu_share_for_kv(int kv_tokens) {
-  return kv_tokens >= PipelineMinKvTokens ? 37 : rvv_pacc_attention_cpu_share();
+  return kv_tokens >= PipelineMinKvTokens ? 11 : rvv_pacc_attention_cpu_share();
 }
 
 // CPU work fraction in thousandths with reusable packed queries on P870.
