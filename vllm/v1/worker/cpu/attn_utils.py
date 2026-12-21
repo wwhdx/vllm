@@ -26,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.worker.cpu.rvv.rvv_kv_cache import rvv_kv_cache_allocator
 from vllm.v1.worker.utils import (
     AttentionGroup,
     add_kv_sharing_layers_to_kv_cache_groups,
@@ -220,6 +221,9 @@ def init_kv_cache(
             device,
             vllm_config.cache_config.get_resolved_kv_cache_layout(),
             kernel_block_sizes,
+            allocate=rvv_kv_cache_allocator(
+                vllm_config, device, kv_cache_allocation_context
+            ),
         )
     for layer_name, target in get_shared_kv_cache_layers(vllm_config).items():
         kv_caches[layer_name] = kv_caches[target]
