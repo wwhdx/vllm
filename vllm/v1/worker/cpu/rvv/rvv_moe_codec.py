@@ -4,7 +4,6 @@
 """Optional lossless weights for the RVV benchmark paths."""
 
 import ctypes
-import mmap
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +11,7 @@ from unittest.mock import patch
 import torch
 
 from .rvv_linear_backend import small_batch_limit
+from .rvv_memory import huge_page_size, private_buffer
 
 
 class _CodecMatrix(ctypes.Structure):
@@ -56,14 +56,7 @@ def _require_codec_support(library):
 
 
 def _codec_huge_page_size() -> int:
-    if not hasattr(mmap, "MADV_HUGEPAGE"):
-        return 0
-    try:
-        return int(
-            Path("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size").read_text()
-        )
-    except (OSError, ValueError):
-        return 0
+    return huge_page_size()
 
 
 def _expert_codec_page_size() -> int:
@@ -73,20 +66,7 @@ def _expert_codec_page_size() -> int:
 
 
 def _codec_payload(size: int, page_size: int) -> torch.Tensor:
-    if page_size > mmap.PAGESIZE and size >= page_size:
-        try:
-            buf = mmap.mmap(
-                -1, size + page_size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
-            )
-            base = ctypes.addressof(ctypes.c_ubyte.from_buffer(buf))
-            buf.madvise(mmap.MADV_HUGEPAGE)
-            # frombuffer owns a reference to the mapping for the tensor lifetime.
-            return torch.frombuffer(
-                buf, dtype=torch.uint8, count=size, offset=-base % page_size
-            )
-        except OSError:
-            pass
-    return torch.empty(size, dtype=torch.uint8)
+    return private_buffer(size, torch.uint8, page_size)
 
 
 def _encode_matrix(weight, plan, encode, limit, *, page_size: int = 0):

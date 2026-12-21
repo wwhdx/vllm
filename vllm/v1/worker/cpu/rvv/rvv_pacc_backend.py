@@ -14,6 +14,8 @@ import torch
 
 from vllm.logger import init_logger
 
+from .rvv_memory import huge_page_size, private_buffer
+
 logger = init_logger(__name__)
 
 
@@ -60,7 +62,9 @@ class PACCLinearBackend:
         self.library.rvv_pacc_gemm_bf16.argtypes = [pointer] * 6 + [integer] * 3
         self.library.rvv_pacc_gemm_bf16.restype = None
         self.router_gemm = getattr(self.library, "rvv_pacc_gemm_router_bf16", None)
-        self.router_bounds = getattr(self.library, "rvv_pacc_router_weight_bounds_bf16", None)
+        self.router_bounds = getattr(
+            self.library, "rvv_pacc_router_weight_bounds_bf16", None
+        )
         if self.router_gemm is None or self.router_bounds is None:
             self.router_gemm = self.router_bounds = None
         else:
@@ -77,11 +81,15 @@ class PACCLinearBackend:
             self.pack_paired.restype = integer
             self.gemm_paired.argtypes = [pointer] * 5 + [integer] * 3
             self.gemm_paired.restype = integer
-        self.gemm_shared_paired = getattr(self.library, "rvv_pacc_gemm_shared_paired_bf16", None)
+        self.gemm_shared_paired = getattr(
+            self.library, "rvv_pacc_gemm_shared_paired_bf16", None
+        )
         if self.pack_paired is None:
             self.gemm_shared_paired = None
         if self.gemm_shared_paired is not None:
-            self.gemm_shared_paired.argtypes = [pointer] * 5 + [integer] * 3 + [ctypes.c_bool]
+            self.gemm_shared_paired.argtypes = (
+                [pointer] * 5 + [integer] * 3 + [ctypes.c_bool]
+            )
             self.gemm_shared_paired.restype = integer
         self.gemm_shared_swiglu = (
             getattr(self.library, "rvv_pacc_gemm_shared_down_swiglu_bf16", None)
@@ -170,6 +178,7 @@ class PACCLinearBackend:
             )
         self.calls = calls
         self.lock = Lock()
+        self.page_size = huge_page_size()
         self.packed_x: torch.Tensor | None = None
         self._shared_input = local()
         self._packed_shared_input = None
@@ -211,7 +220,7 @@ class PACCLinearBackend:
         if not self.supports_weight(n, k):
             return None
         contiguous = weight.contiguous()
-        packed = torch.empty_like(contiguous)
+        packed = private_buffer(n * k, weight.dtype, self.page_size).view(n, k)
         if self.pack_paired is not None and (n, k) in self.paired_projections:
             status = self.pack_paired(contiguous.data_ptr(), packed.data_ptr(), k, n)
             if status:
@@ -222,9 +231,16 @@ class PACCLinearBackend:
             )
         shared_paired = None
         packed_bytes = packed.nbytes
-        if self.gemm_shared_paired is not None and (n, k) in self.shared_expert_projections:
-            shared_paired = torch.empty_like(contiguous)
-            status = self.pack_paired(contiguous.data_ptr(), shared_paired.data_ptr(), k, n)
+        if (
+            self.gemm_shared_paired is not None
+            and (n, k) in self.shared_expert_projections
+        ):
+            shared_paired = private_buffer(n * k, weight.dtype, self.page_size).view(
+                n, k
+            )
+            status = self.pack_paired(
+                contiguous.data_ptr(), shared_paired.data_ptr(), k, n
+            )
             if status:
                 raise RuntimeError(f"PACC shared BF16 packing failed ({status})")
             packed_bytes += shared_paired.nbytes
@@ -275,7 +291,9 @@ class PACCLinearBackend:
         self._packed_shared_input = None
         elements = ((rows + 63) // 64) * 64 * columns
         if self.packed_x is None or self.packed_x.numel() < elements:
-            self.packed_x = torch.zeros(elements, dtype=torch.bfloat16)
+            self.packed_x = private_buffer(
+                elements, torch.bfloat16, self.page_size
+            ).zero_()
         return self.packed_x
 
     def run(self, x, weight: PACCProjectionWeight, out, m, k, n) -> bool:
@@ -310,8 +328,15 @@ class PACCLinearBackend:
                 and ((n, k) == (2048, 512) or reuse_input)
             ):
                 status = self.gemm_shared_paired(
-                    self.devices, x.data_ptr(), weight.shared_paired.data_ptr(),
-                    out.data_ptr(), packed.data_ptr(), m, k, n, reuse_input,
+                    self.devices,
+                    x.data_ptr(),
+                    weight.shared_paired.data_ptr(),
+                    out.data_ptr(),
+                    packed.data_ptr(),
+                    m,
+                    k,
+                    n,
+                    reuse_input,
                 )
                 paired_shared = status == 0
                 if paired_shared:
@@ -320,14 +345,20 @@ class PACCLinearBackend:
                     if reuse_input:
                         key = "pacc_shared_expert_input_reuse"
                         self.calls[key] = self.calls.get(key, 0) + 1
-            if not paired_shared and self.gemm_paired is not None and (n, k) in self.paired_projections:
+            if (
+                not paired_shared
+                and self.gemm_paired is not None
+                and (n, k) in self.paired_projections
+            ):
                 status = self.gemm_paired(*args, m, k, n)
                 if status:
                     raise RuntimeError(f"PACC paired BF16 projection failed ({status})")
             elif not paired_shared:
                 fp32_elements = m * n
                 if self.fp32 is None or self.fp32.numel() < fp32_elements:
-                    self.fp32 = torch.zeros(fp32_elements, dtype=torch.float32)
+                    self.fp32 = private_buffer(
+                        fp32_elements, torch.float32, self.page_size
+                    ).zero_()
                 self.library.rvv_pacc_gemm_bf16(*args, self.fp32.data_ptr(), m, k, n)
             key = "pacc_bf16_gemm"
             if not self.calls.get(key):
@@ -349,8 +380,15 @@ class PACCLinearBackend:
                 return None
             packed = self._packed_input(rows, 2048)
             if gemm(
-                self.devices, x.data_ptr(), weight.data_ptr(), out.data_ptr(),
-                packed.data_ptr(), rows, 2048, 1024, False,
+                self.devices,
+                x.data_ptr(),
+                weight.data_ptr(),
+                out.data_ptr(),
+                packed.data_ptr(),
+                rows,
+                2048,
+                1024,
+                False,
             ):
                 return None
             for name in (

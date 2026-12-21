@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 import torch
 
+from .rvv_memory import private_buffer
+
 if TYPE_CHECKING:
     from .rvv_pacc_backend import PACCLinearBackend
 
@@ -135,7 +137,12 @@ class RVVLinear:
             workspace = scope[1]
             buffer = getattr(workspace, "output", None)
             if buffer is None or buffer.size(0) < m or buffer.size(1) != self.n:
-                buffer = torch.empty(shape, dtype=x.dtype, device=x.device)
+                if self.pacc is not None and self.pacc_weight is not None:
+                    buffer = private_buffer(
+                        m * self.n, x.dtype, self.pacc.page_size
+                    ).view(shape)
+                else:
+                    buffer = torch.empty(shape, dtype=x.dtype, device=x.device)
                 workspace.output = buffer
             out = buffer[:m]
         else:
