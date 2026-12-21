@@ -487,6 +487,18 @@ bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
 template <bool Validate>
 bool pack_value(const PaccAttentionRequest& attn, const QueryBlock& block,
                 Panel& panel, int first, int count, bool tiled_kv) {
+  // pack_key already clears trailing lanes. Clear the corresponding V
+  // lanes too, before converting the live rows. A masked probability
+  // times a stale NaN still gives a NaN. Both 16-bit formats use +0.
+  if (const int used = count % SoftmaxKeys) {
+    const int padding = SoftmaxKeys - used;
+    const int columns = tiled_kv ? Width / 2 : Width;
+    for (int half = 0; half * columns < Width; ++half) {
+      const int offset = (half * PanelKeys + count) * columns;
+      __builtin_memset(panel.value + offset, 0,
+                       padding * columns * sizeof(panel.value[0]));
+    }
+  }
   // Publish the panel format together with the packed data. Repack large V
   // in BF16 so finite outliers cannot overflow the FP16 matrix operands.
   panel.fp16 =
@@ -1372,14 +1384,20 @@ __pacc_kernel__ void attention_kernel(const pacc_u* worker, void* arg) {
           const int preparing = ordinal + ahead;
           auto& pack_gate = job.gates[preparing % 2];
           // All four harts release a slot after their last use. Packing
-          // can overlap the next QK and softmax.
+          // can overlap the next QK and softmax. On an eight-token tail,
+          // the loader without PV rows can already have released its share
+          // of this generation before its peer starts packing. The previous
+          // generation is complete once all of its releases are visible.
           const int pack_generation = (preparing / 2) * Workers;
-          while (__atomic_load_n(&pack_gate.consumed, __ATOMIC_ACQUIRE) !=
+          while (__atomic_load_n(&pack_gate.consumed, __ATOMIC_ACQUIRE) <
                  pack_generation) {
           }
           auto& next_panel =
               *reinterpret_cast<Panel*>(sram + (2 + preparing % 2) * Bank);
-          const int count = std::min(PanelKeys, max_key - key_begin);
+          // The last aligned softmax slice can extend beyond the logical
+          // sequence. Its unused cache slots need not have been written.
+          const int count = std::min(
+              PanelKeys, std::min(max_key, attn.kv_tokens) - key_begin);
           // Every block starts from key zero, and the cache is immutable for
           // the duration of this launch. Each loader validates new keys once.
           const bool check = !pipeline || key_begin + count > checked_keys;
