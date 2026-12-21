@@ -296,7 +296,7 @@ void activation_lut_bf16(torch::Tensor& out, torch::Tensor& input,
 
 bool cpu_attn_has_isa(const std::string& isa);
 bool cpu_attn_supports_pacc_prefill(const torch::Tensor& scheduler_metadata);
-bool cpu_attn_supports_tiled_kv();
+int64_t cpu_attn_tiled_kv_value_width();
 bool cpu_has_amx_fp8();
 
 torch::Tensor get_scheduler_metadata(
@@ -968,7 +968,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("cpu_attn_has_isa(str isa) -> bool", &cpu_attn_has_isa);
   ops.def("cpu_attn_supports_pacc_prefill(Tensor scheduler_metadata) -> bool",
           &cpu_attn_supports_pacc_prefill);
-  ops.def("cpu_attn_supports_tiled_kv() -> bool", &cpu_attn_supports_tiled_kv);
+  ops.def("cpu_attn_tiled_kv_value_width() -> int",
+          &cpu_attn_tiled_kv_value_width);
+  // Old workers interpret true as permission to submit 128-column V rows
+  // to an unversioned PACC kernel. Never pair it with a different layout.
+  ops.def("cpu_attn_supports_tiled_kv() -> bool",
+          []() { return cpu_attn_tiled_kv_value_width() == 128; });
   ops.def(
       "get_scheduler_metadata(int num_req, int num_heads_q, int num_heads_kv, "
       "int head_dim, Tensor seq_lens, ScalarType dtype, Tensor "

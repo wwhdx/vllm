@@ -12,7 +12,63 @@ import torch
 import vllm
 from vllm import _cpu_ops as ops
 from vllm.v1.attention.backends.cpu_attn import CPUAttentionMetadata
-from vllm.v1.worker.cpu.rvv.rvv_pacc_attention import PACCAttentionBackend
+from vllm.v1.worker.cpu.rvv.rvv_pacc_attention import (
+    PACCAttentionBackend,
+    _tiled_kv_submit,
+)
+
+
+class TestTiledKVLayout(unittest.TestCase):
+    def test_cpu_and_pacc_abi_pairs(self):
+        # These stand in only for the two native libraries' export tables.
+        symbols = {
+            32: "rvv_pacc_attention_submit_tiled_kv_v32",
+            128: "rvv_pacc_attention_submit_tiled_kv",
+        }
+        for legacy, width, expected in (
+            (None, None, 0),
+            (False, None, 0),
+            (True, None, 128),
+            (None, 32, 32),
+            (False, 32, 32),
+            (False, 128, 128),
+            (True, 32, 32),
+            (True, 0, 0),
+            (True, 64, 0),
+        ):
+            cpu = SimpleNamespace()
+            if legacy is not None:
+                cpu.cpu_attn_supports_tiled_kv = lambda flag=legacy: flag
+            if width is not None:
+                cpu.cpu_attn_tiled_kv_value_width = lambda tile=width: tile
+
+            for available in ((), (32,), (128,), (32, 128)):
+                with self.subTest(legacy=legacy, width=width, pacc=available):
+                    library = SimpleNamespace()
+                    for tile in available:
+                        setattr(library, symbols[tile], lambda *args, v=tile: v)
+                    submit, actual = _tiled_kv_submit(
+                        cpu, library, kv_transfer=False, dtype=torch.bfloat16
+                    )
+                    if expected in available:
+                        self.assertEqual(actual, expected)
+                        self.assertEqual(submit(), expected)
+                    else:
+                        self.assertIsNone(submit)
+                        self.assertEqual(actual, 0)
+
+    def test_shared_pages_and_other_dtypes_stay_untiled(self):
+        def unexpected_probe():
+            self.fail("Tiling must be disabled before querying private page formats")
+
+        cpu = SimpleNamespace(cpu_attn_tiled_kv_value_width=unexpected_probe)
+        library = SimpleNamespace(rvv_pacc_attention_submit_tiled_kv_v32=lambda: 32)
+        for transfer, dtype in ((True, torch.bfloat16), (False, torch.float16)):
+            with self.subTest(kv_transfer=transfer, dtype=dtype):
+                self.assertEqual(
+                    _tiled_kv_submit(cpu, library, kv_transfer=transfer, dtype=dtype),
+                    (None, 0),
+                )
 
 
 class TestPrefillSplit(unittest.TestCase):

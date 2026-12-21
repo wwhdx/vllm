@@ -16,6 +16,7 @@
 
 #include "cpu/cpu_arch_macros.h"
 #include "cpu/utils.hpp"
+#include "rvv/rvv_kv_layout.hpp"
 
 namespace cpu_attention {
 enum class ISA { AMX, VEC, VEC16, NEON, VXE, RVV, VSX, AMX_FP8 };
@@ -1158,7 +1159,6 @@ class AttentionScheduler {
   }
 };
 
-inline constexpr int32_t RvvTiledValueWidth = 128;
 inline constexpr int32_t RvvPrefillPairedMinKvTokens = 8192;
 
 #if defined(VLLM_RVV_BF16_ATTN) && __riscv_v_min_vlen == 128
@@ -1529,7 +1529,7 @@ class AttentionMainLoop {
             // HeadDimAlignment] = [MaxQHeadNumPerIteration, block_size] @
             // [block_size, HeadDimAlignment]
             if (use_tiled_kv) {
-              // Each 32-token group stores contiguous 128-column V rows.
+              // Each V row in a token group occupies one cache line.
               // Continue the same FP32 accumulation across group boundaries.
               const int32_t column = head_dim_group_idx * headdim_alignment;
               const int32_t col_offset =

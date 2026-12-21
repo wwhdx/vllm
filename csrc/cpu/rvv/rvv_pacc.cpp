@@ -2629,7 +2629,7 @@ extern "C" int rvv_pacc_attention_submit(Devices* devices,
   return submit_attention(devices, request, false);
 }
 
-extern "C" int rvv_pacc_attention_submit_tiled_kv(
+extern "C" int rvv_pacc_attention_submit_tiled_kv_v32(
     Devices* devices, const PaccAttentionRequest* request) {
   return submit_attention(devices, request, true);
 }

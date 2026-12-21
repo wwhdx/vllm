@@ -47,6 +47,10 @@ bool cpu_attn_supports_tiled_kv() {
 #endif
 }
 
+int64_t cpu_attn_tiled_kv_value_width() {
+  return cpu_attn_supports_tiled_kv() ? cpu_attention::RvvTiledValueWidth : 0;
+}
+
 // Let PACC dispatch detect a CPU extension with reusable packed queries.
 extern "C" int cpu_attn_rvv_prefill_pack_available() {
   return cpu_attn_supports_tiled_kv();

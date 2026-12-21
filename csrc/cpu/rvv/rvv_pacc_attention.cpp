@@ -18,6 +18,7 @@
 #include <sifive_vector.h>
 
 #include "pacc.h"
+#include "rvv_kv_layout.hpp"
 
 namespace {
 
@@ -339,24 +340,61 @@ bool pack_key(const PaccAttentionRequest& attn, const QueryBlock& block,
   return valid;
 }
 
-// Load two groups of 256 values together. Interleave their conversions
-// and defer the scalar validity check until the end of this stripe.
+// Join four V32 stripes into consecutive 128-column panel rows. Each X390
+// register holds two input rows. For stripes A/B, slide up B's even row
+// into A, then slide A's original odd row into the low half of B. Repeat
+// for C/D so the eight registers can be converted and stored together.
 template <bool Validate, bool Fp16>
 inline bool pack_value_stripe(const __bf16* input, void* out) {
   static_assert(SoftmaxKeys == 32 && Width == 256);
-  constexpr int elements = SoftmaxKeys * (Width / 2);
+  constexpr int Columns = cpu_attention::RvvTiledValueWidth;
+  static_assert(Columns == 32);
+  constexpr int stride = SoftmaxKeys * Columns;
+  const auto* b = input + stride;
+  const auto* c = input + 2 * stride;
+  const auto* d = input + 3 * stride;
   // BF16 0x4780 is 65536, 0x7f80 is infinity. The shifted bits below
   // discard the sign before comparing against the first invalid value.
   constexpr int limit = (Fp16 ? 0x4780 : 0x7f80) << 1;
-  long n, bad, loops = elements / 512;
-  asm volatile(R"(
-          vsetvli %[n], zero, e16, m4, ta, ma
+  long n, bad, loops = SoftmaxKeys / 4;
+  asm volatile(
+      R"(
           .if %[check]
+            vsetvli %[n], zero, e16, m4, ta, ma
             vmv.v.i v12, 0
           .endif
           1:
-          vl8re16.v v0, (%[input])
-          addi %[input], %[input], 1024
+          vl1re16.v v0, (%[a])
+          vl1re16.v v1, (%[c])
+          vl1re16.v v2, (%[b])
+          vl1re16.v v3, (%[d])
+          addi %[a], %[a], 128
+          addi %[c], %[c], 128
+          addi %[b], %[b], 128
+          addi %[d], %[d], 128
+          vl1re16.v v4, (%[a])
+          vl1re16.v v5, (%[c])
+          vl1re16.v v6, (%[b])
+          vl1re16.v v7, (%[d])
+          addi %[a], %[a], 128
+          addi %[c], %[c], 128
+          addi %[b], %[b], 128
+          addi %[d], %[d], 128
+          vmv2r.v v8, v0
+          vmv2r.v v10, v4
+          vsetvli %[n], zero, e16, m1, ta, ma
+          vslideup.vx v0, v2, %[cols]
+          vslideup.vx v1, v3, %[cols]
+          vslideup.vx v4, v6, %[cols]
+          vslideup.vx v5, v7, %[cols]
+          vsetvli zero, %[cols], e16, m1, tu, ma
+          vslidedown.vx v2, v8, %[cols]
+          vslidedown.vx v3, v9, %[cols]
+          vslidedown.vx v6, v10, %[cols]
+          vslidedown.vx v7, v11, %[cols]
+          .if %[fp] || %[check]
+            vsetvli %[n], zero, e16, m4, ta, ma
+          .endif
           .if %[fp]
             vfwcvtbf16.f.f.v v16, v0
             vfwcvtbf16.f.f.v v24, v4
@@ -380,14 +418,14 @@ inline bool pack_value_stripe(const __bf16* input, void* out) {
             vfirst.m %[bad], v0
           .endif
         )"
-               : [input] "+&r"(input), [out] "+&r"(out), [loops] "+&r"(loops),
-                 [n] "=&r"(n), [bad] "=&r"(bad)
-               : [check] "i"(Validate), [fp] "i"(Fp16),
-                 [threshold] "r"(Validate ? limit - 1 : 0)
-               : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
-                 "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18",
-                 "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
-                 "v28", "v29", "v30", "v31", "vl", "vtype", "memory");
+      : [a] "+&r"(input), [b] "+&r"(b), [c] "+&r"(c), [d] "+&r"(d),
+        [out] "+&r"(out), [loops] "+&r"(loops), [n] "=&r"(n), [bad] "=&r"(bad)
+      : [check] "i"(Validate), [fp] "i"(Fp16), [cols] "r"(Columns),
+        [threshold] "r"(Validate ? limit - 1 : 0)
+      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+        "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20",
+        "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30",
+        "v31", "vl", "vtype", "memory");
   return !Validate || bad < 0;
 }
 
@@ -395,6 +433,7 @@ template <bool Validate, bool Fp16>
 bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
                       Panel& panel, int first, int count) {
   constexpr int Columns = Width / 2;
+  constexpr int Stripe = cpu_attention::RvvTiledValueWidth;
   const long head = block.head * attn.cache_head_stride;
   bool valid = true;
   for (int copied = 0; copied < count;) {
@@ -406,7 +445,7 @@ bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
                        attn.pages[pos / attn.page_size] * attn.cache_stride +
                        head + (offset / SoftmaxKeys) * SoftmaxKeys * Width;
     for (int half = 0; half < 2; ++half) {
-      const auto* src = base + (half * SoftmaxKeys + lane) * Columns;
+      const auto* src = base + half * SoftmaxKeys * Columns + lane * Stripe;
       const int offset_v = (half * PanelKeys + copied) * Columns;
       if (take == SoftmaxKeys && __riscv_vlenb() == 128) {
         void* out = Fp16 ? static_cast<void*>(panel.half_value + offset_v)
@@ -414,23 +453,27 @@ bool pack_tiled_value(const PaccAttentionRequest& attn, const QueryBlock& block,
         valid &= pack_value_stripe<Validate, Fp16>(src, out);
         continue;
       }
-      for (int i = 0, vl; i < take * Columns; i += vl) {
-        vl = __riscv_vsetvl_e16m4(take * Columns - i);
-        const auto values = __riscv_vle16_v_bf16m4(src + i, vl);
-        if constexpr (Validate) {
-          const auto bits = __riscv_vreinterpret_v_bf16m4_u16m4(values);
-          const auto mag = __riscv_vand_vx_u16m4(bits, 0x7fff, vl);
-          // 0x4780 is BF16 65536, the first magnitude above FP16 max.
-          const auto bad =
-              __riscv_vmsgeu_vx_u16m4_b4(mag, Fp16 ? 0x4780 : 0x7f80, vl);
-          valid &= __riscv_vfirst_m_b4(bad, vl) < 0;
-        }
-        if constexpr (Fp16) {
-          const auto wide = __riscv_vfwcvtbf16_f_f_v_f32m8(values, vl);
-          __riscv_vse16_v_f16m4(panel.half_value + offset_v + i,
-                                __riscv_vfncvt_f_f_w_f16m4(wide, vl), vl);
-        } else {
-          __riscv_vse16_v_bf16m4(panel.value + offset_v + i, values, vl);
+      // A complete 32-column row fits in e16,m4 even at VLEN=128.
+      for (int col = 0; col < Columns; col += Stripe) {
+        for (int row = 0; row < take; ++row) {
+          const int dst = offset_v + row * Columns + col;
+          const auto values = __riscv_vle16_v_bf16m4(
+              src + col * SoftmaxKeys + row * Stripe, Stripe);
+          if constexpr (Validate) {
+            const auto bits = __riscv_vreinterpret_v_bf16m4_u16m4(values);
+            const auto mag = __riscv_vand_vx_u16m4(bits, 0x7fff, Stripe);
+            const auto bad =
+                __riscv_vmsgeu_vx_u16m4_b4(mag, Fp16 ? 0x4780 : 0x7f80, Stripe);
+            valid &= __riscv_vfirst_m_b4(bad, Stripe) < 0;
+          }
+          if constexpr (Fp16) {
+            const auto wide = __riscv_vfwcvtbf16_f_f_v_f32m8(values, Stripe);
+            __riscv_vse16_v_f16m4(panel.half_value + dst,
+                                  __riscv_vfncvt_f_f_w_f16m4(wide, Stripe),
+                                  Stripe);
+          } else {
+            __riscv_vse16_v_bf16m4(panel.value + dst, values, Stripe);
+          }
         }
       }
     }

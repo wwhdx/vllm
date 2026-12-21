@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "cpu_types_riscv_defs.hpp"
+#include "rvv/rvv_kv_layout.hpp"
 
 namespace {
 
@@ -237,17 +238,18 @@ __attribute__((always_inline)) inline void accumulate_pv_tiled_four_heads(
     vfloat32m4_t& a1, vfloat32m4_t& a2, vfloat32m4_t& a3) {
   int positions = 32 / 4;
   const __bf16* next;
+  constexpr int pitch = cpu_attention::RvvTiledValueWidth * sizeof(__bf16);
 
   // Four FP32 accumulators and four widened V rows fill the vector register
   // file. Keep one vtype for each set of four FMAs in KV order.
   asm volatile(
       "1:\n"
       "vl2re16.v v18, (%[value])\n"
-      "addi %[next], %[value], 256\n"
+      "addi %[next], %[value], %[row1]\n"
       "vl2re16.v v22, (%[next])\n"
-      "addi %[next], %[value], 512\n"
+      "addi %[next], %[value], %[row2]\n"
       "vl2re16.v v26, (%[next])\n"
-      "addi %[next], %[value], 768\n"
+      "addi %[next], %[value], %[row3]\n"
       "vl2re16.v v30, (%[next])\n"
       "vsetivli zero, 16, e16,m2,ta,ma\n"
       "vfwcvtbf16.f.f.v v16, v18\n"
@@ -277,7 +279,8 @@ __attribute__((always_inline)) inline void accumulate_pv_tiled_four_heads(
       : [a0] "+&vr"(a0), [a1] "+&vr"(a1), [a2] "+&vr"(a2), [a3] "+&vr"(a3),
         [value] "+&r"(value), [prob] "+&r"(probability),
         [positions] "+&r"(positions), [next] "=&r"(next)
-      : [step] "r"(4 * 128 * sizeof(__bf16))
+      : [row1] "i"(pitch), [row2] "i"(2 * pitch), [row3] "i"(3 * pitch),
+        [step] "r"(4 * pitch)
       : "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
         "v26", "v27", "v28", "v29", "v30", "v31", "ft0", "ft1", "ft2", "ft3",
         "vl", "vtype", "memory");
@@ -323,7 +326,7 @@ void pv_tiled_pair(const float (*probability)[heads * 32],
   constexpr int cols = 16;
   constexpr int head_dim = 256;
   constexpr int positions = 32;
-  constexpr int tiled_width = 128;
+  constexpr int tiled_width = cpu_attention::RvvTiledValueWidth;
   for (int head = 0; head < heads; head += 4) {
     for (int col = 0; col < head_dim; col += cols) {
       float* dst = output + head * head_dim + col;

@@ -374,6 +374,30 @@ class PACCAttentionBackend:
         return True
 
 
+def _tiled_kv_submit(cpu_ops, library, *, kv_transfer: bool, dtype: torch.dtype):
+    """Use private BF16 pages only when both libraries agree on the V layout."""
+    if kv_transfer or dtype != torch.bfloat16:
+        return None, 0
+
+    get_width = getattr(cpu_ops, "cpu_attn_tiled_kv_value_width", None)
+    if get_width is not None:
+        # A new CPU library can explicitly disable tiling or report a width
+        # unknown to this worker. Never reinterpret either case as legacy V128.
+        width = get_width()
+    else:
+        legacy = getattr(cpu_ops, "cpu_attn_supports_tiled_kv", None)
+        width = 128 if legacy is not None and legacy() else 0
+
+    if width == 32:
+        symbol = "rvv_pacc_attention_submit_tiled_kv_v32"
+    elif width == 128:
+        symbol = "rvv_pacc_attention_submit_tiled_kv"
+    else:
+        return None, 0
+    submit = getattr(library, symbol, None)
+    return (submit, width) if submit is not None else (None, 0)
+
+
 @contextmanager
 def pacc_attention_dispatch(pacc: "PACCLinearBackend", vllm_config: "VllmConfig"):
     submit = getattr(pacc.library, "rvv_pacc_attention_submit", None)
@@ -384,16 +408,13 @@ def pacc_attention_dispatch(pacc: "PACCLinearBackend", vllm_config: "VllmConfig"
         yield
         return
 
-    cpu_supports_tiled = getattr(torch.ops._C, "cpu_attn_supports_tiled_kv", None)
-    tiled_submit = getattr(pacc.library, "rvv_pacc_attention_submit_tiled_kv", None)
-    # The page payload stays private to this engine.
-    tiled_kv = (
-        vllm_config.kv_transfer_config is None
-        and vllm_config.model_config.dtype == torch.bfloat16
-        and cpu_supports_tiled is not None
-        and cpu_supports_tiled()
-        and tiled_submit is not None
+    tiled_submit, value_width = _tiled_kv_submit(
+        torch.ops._C,
+        pacc.library,
+        kv_transfer=vllm_config.kv_transfer_config is not None,
+        dtype=vllm_config.model_config.dtype,
     )
+    tiled_kv = tiled_submit is not None
     backend = PACCAttentionBackend(
         pacc, tiled_submit if tiled_kv else submit, wait, supports_prefill, tiled_kv
     )
@@ -422,7 +443,11 @@ def pacc_attention_dispatch(pacc: "PACCLinearBackend", vllm_config: "VllmConfig"
             "P870 and PACC prefill attention enabled for %d layers", len(attached)
         )
         if tiled_kv and attached:
-            logger.info("Using tiled RVV KV pages for %d layers", len(attached))
+            logger.info(
+                "Using tiled RVV KV pages for %d layers (V%d)",
+                len(attached),
+                value_width,
+            )
         yield
     finally:
         for impl in attached:
