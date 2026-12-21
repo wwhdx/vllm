@@ -327,9 +327,10 @@ class AttentionScratchPad {
     return reinterpret_cast<float*>(thread_scratchpad_ptr + sum_buffer_offset_);
   }
 
-  volatile bool* get_reduce_flag_buffer() {
-    return reinterpret_cast<volatile bool*>(reduction_scratchpad_ptr +
-                                            reduce_flag_buffer_offset_);
+  bool* get_reduce_flag_buffer() {
+    static_assert(std::atomic_ref<bool>::required_alignment == alignof(bool));
+    return reinterpret_cast<bool*>(reduction_scratchpad_ptr +
+                                   reduce_flag_buffer_offset_);
   }
 
   float* get_reduce_output_buffer() {
@@ -1176,6 +1177,7 @@ struct AttentionInput {
   // FP8 query scale (used by AMX_FP8 which quantizes query inside the kernel)
   float q_scale_fp8 = 1.0f;
   bool tiled_kv = false;
+  bool packed_decode = false;
 };
 
 #define DEFINE_CPU_ATTENTION_PARAMS                                         \
@@ -1894,6 +1896,17 @@ class AttentionMainLoop {
     void* scratchpad_ptr =
         cpu_utils::ScratchPadManager::get_scratchpad_manager()
             ->get_data<void>();
+    // A small tiled GQA decode has independent heads but only a few KV
+    // reductions. Distribute those heads without changing the order of splits.
+    const bool tiled_decode =
+        ISAType == ISA::RVV && input->tiled_kv && input->packed_decode;
+    constexpr int32_t heads_per_group = 8;
+    int32_t reduction_shards = 1;
+    if (tiled_decode &&
+        metadata.reduction_item_num <= thread_num / heads_per_group) {
+      reduction_shards = heads_per_group;
+    }
+
     // Initialize split completion flags before the team starts. This removes
     // a team-wide entry barrier from every attention call that splits KV.
     if (metadata.workitem_group_num > 0 && metadata.reduction_split_num > 0) {
@@ -1902,15 +1915,17 @@ class AttentionMainLoop {
            ++item_idx) {
         const ReductionWorkItemGroup& item =
             metadata.reduction_items_ptr[item_idx];
+        if (item.q_token_id_num != 1 || item.q_head_num != heads_per_group) {
+          reduction_shards = 1;
+        }
         init_pad.update(item.scratch_offset, item.split_num, head_dim,
                         item.q_token_id_num * item.q_head_num,
                         sizeof(partial_output_buffer_t));
-        volatile bool* flags = init_pad.get_reduce_flag_buffer();
+        bool* flags = init_pad.get_reduce_flag_buffer();
         for (int32_t split_idx = 0; split_idx < item.split_num; ++split_idx) {
           flags[split_idx] = false;
         }
       }
-      std::atomic_thread_fence(std::memory_order_release);
     }
 
 #pragma omp parallel for schedule(static, 1)
@@ -1967,13 +1982,25 @@ class AttentionMainLoop {
 
       const int32_t reduction_item_num = metadata.reduction_item_num;
       const int32_t workitem_groups_counter_num = metadata.task_span_num;
-      const int32_t reduction_items_counter_num = reduction_item_num;
+      const int32_t reduction_items_counter_num =
+          reduction_item_num * reduction_shards;
       const int32_t total_counter_num =
           workitem_groups_counter_num + reduction_items_counter_num;
 
-      // main loop
+      // Give the first wave stable ownership to reuse KV across decode steps.
+      // Reduced OpenMP teams must take all tasks from the queue: a worker
+      // waiting on a reduction must never own an unstarted span.
+      int32_t first_wave = 0;
+#ifdef _OPENMP
+      if (tiled_decode && omp_get_num_threads() == thread_num) {
+        first_wave = std::min(thread_num, workitem_groups_counter_num);
+      }
+#endif
+      bool local_span = thread_id < first_wave;
       for (;;) {
-        int64_t task_idx = metadata.acquire_counter();
+        int64_t task_idx =
+            local_span ? thread_id : first_wave + metadata.acquire_counter();
+        local_span = false;
 
         if (task_idx >= total_counter_num) {
           // no more tasks, leave loop
@@ -2131,7 +2158,7 @@ class AttentionMainLoop {
                 qk_bf16 = attn_impl.can_use_bf16_qk(
                     q_buffer, static_cast<int64_t>(q_head_tile_size) * head_dim,
                     rounded_kv_tile_end_pos - rounded_kv_tile_start_pos,
-                    query_pack);
+                    query_pack, tiled_decode && actual_q_token_num == 1);
               }
 
               if (use_sink) {
@@ -2348,7 +2375,7 @@ class AttentionMainLoop {
                   buffer_manager.update(reduction_item.scratch_offset,
                                         reduction_item.split_num, head_dim,
                                         stride, sizeof(float));
-                  volatile bool* split_flag_buffer =
+                  bool* split_flag_buffer =
                       buffer_manager.get_reduce_flag_buffer() + curr_spilt_id;
                   float* split_output_buffer =
                       buffer_manager.get_reduce_output_buffer() +
@@ -2371,7 +2398,7 @@ class AttentionMainLoop {
         } else {
           task_idx -= workitem_groups_counter_num;
           ReductionWorkItemGroup* const curr_workitem_groups =
-              reduction_items + task_idx;
+              reduction_items + task_idx / reduction_shards;
           const int32_t curr_output_token_idx =
               curr_workitem_groups->q_token_id_start;
           const int32_t curr_output_token_num =
@@ -2393,21 +2420,29 @@ class AttentionMainLoop {
           buffer_manager.update(curr_workitem_groups->scratch_offset,
                                 curr_split_num, head_dim, stride,
                                 sizeof(float));
-          volatile bool* split_flag_buffer =
-              buffer_manager.get_reduce_flag_buffer();
+          bool* split_flag_buffer = buffer_manager.get_reduce_flag_buffer();
           float* split_output_buffer =
               buffer_manager.get_reduce_output_buffer();
           float* split_max_buffer = buffer_manager.get_reduce_max_buffer();
           float* split_sum_buffer = buffer_manager.get_reduce_sum_buffer();
 
+          // Shards own disjoint output rows. Keep the original row stride
+          // between splits, including padding in the max/sum buffers.
+          const int32_t shard_heads = curr_q_heads_per_kv / reduction_shards;
+          const int32_t offset = (task_idx % reduction_shards) * shard_heads;
+          split_output_buffer += offset * head_dim;
+          split_max_buffer += offset;
+          split_sum_buffer += offset;
+          output_buffer_offset += offset * head_dim;
           reduce_splits(split_output_buffer, split_max_buffer, split_sum_buffer,
-                        split_flag_buffer, stride, curr_output_head_num,
+                        split_flag_buffer, stride,
+                        curr_output_head_num / reduction_shards,
                         curr_split_num);
           final_output(
               split_output_buffer,
               reinterpret_cast<query_t*>(input->output) + output_buffer_offset,
-              split_sum_buffer, curr_q_heads_per_kv, curr_output_token_num,
-              q_head_num, output_v_scale);
+              split_sum_buffer, shard_heads, curr_output_token_num, q_head_num,
+              output_v_scale);
         }
       }
     }
@@ -2418,8 +2453,7 @@ class AttentionMainLoop {
   void reduce_splits(float* __restrict__ split_output_buffer,
                      float* __restrict__ split_max_buffer,
                      float* __restrict__ split_sum_buffer,
-                     volatile bool* __restrict__ flags,
-                     const int32_t head_num_per_split,
+                     bool* __restrict__ flags, const int32_t head_num_per_split,
                      const int32_t curr_head_num, const int32_t split_num) {
 #ifdef DEFINE_FAST_EXP
     DEFINE_FAST_EXP
@@ -2437,14 +2471,14 @@ class AttentionMainLoop {
     float* __restrict__ curr_split_sum_buffer = split_sum_buffer;
     constexpr int32_t head_dim_group_num = head_dim / 16;
     for (int32_t split_idx = 0; split_idx < split_num; ++split_idx) {
-      while (!flags[split_idx]) {
+      std::atomic_ref<bool> ready(flags[split_idx]);
+      while (!ready.load(std::memory_order_acquire)) {
 #ifdef FAST_SPINNING
         FAST_SPINNING
 #else
         std::this_thread::yield();
 #endif
       }
-      std::atomic_thread_fence(std::memory_order_acquire);
 
       if (split_idx > 0) {
         float* __restrict__ curr_output_buffer = split_output_buffer;
@@ -2508,7 +2542,7 @@ class AttentionMainLoop {
                       float* __restrict__ split_output_buffer,
                       float* __restrict__ split_max_buffer,
                       float* __restrict__ split_sum_buffer,
-                      volatile bool* __restrict__ flag) {
+                      bool* __restrict__ flag) {
     float* __restrict__ curr_partial_output_buffer = partial_output_buffer;
     float* __restrict__ curr_split_output_buffer = split_output_buffer;
     constexpr int32_t head_dim_group_num = head_dim / 16;
@@ -2523,8 +2557,7 @@ class AttentionMainLoop {
         curr_split_output_buffer += 16;
       }
     }
-    std::atomic_thread_fence(std::memory_order_release);
-    *flag = true;
+    std::atomic_ref<bool>(*flag).store(true, std::memory_order_release);
   }
 
   void final_output(float* __restrict__ partial_q_buffer,

@@ -419,7 +419,8 @@ bool cpu_attn_rvv_decode_qkvg(
       cpu_attention::AttentionImpl<ISA::RVV, c10::BFloat16, head_dim, c10::BFloat16>;
   const int64_t block_size = kv_cache.size(2);
   if ((tiled_kv && !cpu_attn_supports_tiled_kv()) ||
-      metadata->isa != ISA::RVV || block_size <= 0 ||
+      metadata->isa != ISA::RVV ||
+      metadata->thread_num != cpu_utils::get_max_threads() || block_size <= 0 ||
       block_size % Impl::BlockSizeAlignment != 0) {
     return false;
   }
@@ -459,6 +460,7 @@ bool cpu_attn_rvv_decode_qkvg(
   input.causal = true;
   input.sliding_window_size = -1;
   input.tiled_kv = tiled_kv;
+  input.packed_decode = true;
   cpu_attention::AttentionMainLoop<Impl>{}(&input);
   return true;
 #else

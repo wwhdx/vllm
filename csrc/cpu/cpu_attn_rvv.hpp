@@ -379,10 +379,14 @@ class AttentionImpl<ISA::RVV, scalar_t, head_dim, kv_cache_scalar_t> {
   static bool can_use_bf16_qk([[maybe_unused]] const float* q_buffer,
                               [[maybe_unused]] int64_t elements,
                               [[maybe_unused]] int32_t kv_tokens,
-                              [[maybe_unused]] void* packed_query) {
+                              [[maybe_unused]] void* packed_query,
+                              [[maybe_unused]] bool tiled_decode = false) {
   #ifdef VLLM_RVV_BF16_ATTN
     if constexpr (std::is_same_v<scalar_t, c10::BFloat16>) {
-      if (kv_tokens < 256 || !cpu_has_rvv_bf16_fma()) return false;
+      // Short decode splits also use the packed 8-head kernel. Keep the
+      // exactness check below for scales that cannot be represented in BF16.
+      if (kv_tokens < 256 && !(tiled_decode && packed_query)) return false;
+      if (!cpu_has_rvv_bf16_fma()) return false;
       // Check the scaled query once before reusing it across KV blocks.
       constexpr size_t vl = 16;
       auto bits = RVVI(__riscv_vmv_v_x_u32, LMUL_512)(0, vl);
