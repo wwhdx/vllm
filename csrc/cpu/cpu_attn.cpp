@@ -128,6 +128,9 @@ torch::Tensor get_scheduler_metadata(
   input.causal = causal;
   input.isa = isa;
   input.enable_kv_split = enable_kv_split;
+  input.rvv_bf16_decode = isa == cpu_attention::ISA::RVV &&
+                          dtype == at::kBFloat16 &&
+                          cpu_attn_supports_tiled_kv();
   input.dynamic_causal = dynamic_causal.has_value()
                              ? dynamic_causal->data_ptr<int32_t>()
                              : nullptr;

@@ -436,6 +436,7 @@ class AttentionScheduler {
     int32_t kv_block_alignment;  // context length alignment requirement
     bool enable_kv_split;
     int32_t* dynamic_causal;
+    bool rvv_bf16_decode = false;
   };
 
   static constexpr int32_t MaxQTileIterNum = 128;
@@ -477,17 +478,28 @@ class AttentionScheduler {
     const auto request_causal = [&](const int32_t req_id) {
       return is_dynamic_causal ? input.dynamic_causal[req_id] != 0 : causal;
     };
+    const bool rvv_gqa = input.isa == ISA::RVV && input.head_dim == 256 &&
+                         input.num_heads_q == 16 && input.num_heads_kv == 2 &&
+                         input.elem_size == sizeof(c10::BFloat16) &&
+                         input.num_reqs > 0 && input.num_reqs <= 8 &&
+                         sliding_window_size == -1 && causal &&
+                         !is_dynamic_causal;
+    const bool balance_decode = rvv_gqa && input.rvv_bf16_decode &&
+                                input.enable_kv_split &&
+                                kv_len_alignment == 32 &&
+                                max_num_q_per_iter >= original_q_head_per_kv &&
+                                thread_num >= input.num_heads_q;
     const int32_t short_decode_group = [&]() {
-      if (input.isa != ISA::RVV || input.head_dim != 256 ||
-          input.num_heads_q != 16 || input.num_heads_kv != 2 ||
-          input.elem_size != sizeof(c10::BFloat16) || input.num_reqs <= 0 ||
-          input.num_reqs > 2 || thread_num < input.num_reqs * 8 ||
-          sliding_window_size != -1 || !causal || is_dynamic_causal) {
+      if (!rvv_gqa || input.num_reqs > 2 || thread_num < input.num_reqs * 8) {
         return 0;
       }
+      // At four KV tiles the eight-head dot kernels amortize a split
+      // reduction. Below that, give different workers separate query heads.
+      const int32_t short_limit =
+          balance_decode ? 3 * kv_len_alignment : min_split_kv_len;
       for (int32_t req = 0; req < input.num_reqs; ++req) {
         if (request_q_token_num(req) != 1 ||
-            input.seq_lens[req] > min_split_kv_len) {
+            input.seq_lens[req] > short_limit) {
           return 0;
         }
       }
@@ -592,22 +604,40 @@ class AttentionScheduler {
            kv_len_alignment) *
           kv_len_alignment;
 
-      // Qwen3.6 BF16 decode expands each KV slice into one work item per KV
-      // head group. Size the minimum KV slice so the number of expanded work
-      // items fills the team once instead of leaving threads idle on short
-      // contexts or creating two waves on long contexts. This matters more on
-      // m1, where per-thread bandwidth at low active-thread counts is lower.
-      const bool adaptive_decode_split =
-          input.isa == ISA::RVV && input.head_dim == 256 &&
-          input.num_heads_q == 16 && input.num_heads_kv == 2 &&
-          input.elem_size == static_cast<int32_t>(sizeof(c10::BFloat16)) &&
-          input.sliding_window_size == -1 && causal && !is_dynamic_causal &&
-          all_single_token_decode && !short_decode_group &&
-          input.num_reqs <= 8 && total_work_units > 0 &&
+      const bool single_token_gqa = rvv_gqa && all_single_token_decode &&
+                                    !short_decode_group && total_work_units > 0;
+      // Every partition expands once per KV head. Balance the combined
+      // sequence in whole tiles, allowing a span to cross request boundaries.
+      // Rounding cumulative boundaries keeps equal requests aligned when
+      // the number of spans divides evenly across them.
+      const bool balance_tiles = single_token_gqa && balance_decode;
+      const int64_t tiles = total_kv_len / kv_len_alignment;
+      // With an odd team, a single wave leaves a worker idle. Use two
+      // waves only for long spans (at least 2K tokens per worker), where
+      // recovering that worker pays for the extra reductions.
+      const bool two_waves = balance_tiles &&
+                             thread_num % input.num_heads_kv != 0 &&
+                             total_kv_len >= static_cast<int64_t>(thread_num) *
+                                                 4 * min_split_kv_len;
+      const int32_t slots =
+          balance_tiles
+              ? std::min<int64_t>(tiles, two_waves
+                                             ? thread_num
+                                             : thread_num / input.num_heads_kv)
+              : 0;
+      const auto kv_budget = [&](int32_t slot) -> int64_t {
+        if (!balance_tiles) return kv_len_per_thread;
+        const auto boundary = [&](int32_t i) {
+          return (tiles * i + slots - 1) / slots;
+        };
+        return (boundary(slot + 1) - boundary(slot)) * kv_len_alignment;
+      };
+
+      int32_t split_min_kv_len =
+          balance_tiles ? kv_len_alignment : min_split_kv_len;
+      if (single_token_gqa && !balance_tiles &&
           total_work_units <=
-              static_cast<int64_t>(2) * thread_num * min_split_kv_len;
-      int32_t split_min_kv_len = min_split_kv_len;
-      if (adaptive_decode_split) {
+              static_cast<int64_t>(2) * thread_num * min_split_kv_len) {
         // Pick the smallest aligned chunk whose expanded work-item count fits
         // in one team once. For odd team sizes (e.g. 31) this also avoids a
         // single extra work item spilling into a second wave.
@@ -652,9 +682,10 @@ class AttentionScheduler {
       reduce_workitems.reserve(std::min<size_t>(query_tile_num, thread_num));
       std::vector<int32_t> workitem_num_per_thread(thread_num, 0);
 
-      // split tasks
+      // A balanced span must not absorb an extra tile at a request boundary.
+      const int32_t tail_allowance = balance_tiles ? 0 : split_min_kv_len;
       int32_t curr_thread_id = 0;
-      int64_t remaining_kv_len = kv_len_per_thread;
+      int64_t remaining_kv_len = kv_budget(curr_thread_id);
       for (int32_t req_id = 0; req_id < input.num_reqs; ++req_id) {
         const int32_t request_group = request_q_head_group(req_id);
         const int32_t max_num_q_token_per_iter =
@@ -690,7 +721,7 @@ class AttentionScheduler {
           int32_t local_split_id = 0;
 
           while (curr_kv_len > 0) {
-            if (curr_kv_len <= (remaining_kv_len + split_min_kv_len) ||
+            if (curr_kv_len <= (remaining_kv_len + tail_allowance) ||
                 curr_thread_id == (thread_num - 1)) {
               curr_workitem.q_token_num += q_tile_token_num;
               curr_workitem.total_kv_len += curr_kv_len;
@@ -732,7 +763,7 @@ class AttentionScheduler {
 
               // switch to next thread
               ++curr_thread_id;
-              remaining_kv_len = kv_len_per_thread;
+              remaining_kv_len = kv_budget(curr_thread_id);
 
               // retry this iteration
               continue;
@@ -741,8 +772,9 @@ class AttentionScheduler {
             // Split KV only for query tiles exceeding one thread's share;
             // coalesce smaller tiles to amortize scheduling and query copies.
             if (!input.enable_kv_split ||
-                aligned_kv_tile_pos_right - aligned_kv_tile_pos_left <=
-                    kv_len_per_thread) {
+                (!balance_tiles &&
+                 aligned_kv_tile_pos_right - aligned_kv_tile_pos_left <=
+                     kv_len_per_thread)) {
               // if requires a new q tile iteration and already has workitems,
               // leave this workitem to next thread
               if (curr_workitem.q_token_num % default_tile_token_num == 0 &&
@@ -757,7 +789,7 @@ class AttentionScheduler {
 
                 // switch to next thread
                 ++curr_thread_id;
-                remaining_kv_len = kv_len_per_thread;
+                remaining_kv_len = kv_budget(curr_thread_id);
               }
 
               curr_workitem.q_token_num += q_tile_token_num;
@@ -802,7 +834,7 @@ class AttentionScheduler {
 
             // switch to next thread
             ++curr_thread_id;
-            remaining_kv_len = kv_len_per_thread;
+            remaining_kv_len = kv_budget(curr_thread_id);
           }
 
           if (grouped_query && curr_workitem.total_kv_len > 0 &&
@@ -1902,9 +1934,14 @@ class AttentionMainLoop {
         ISAType == ISA::RVV && input->tiled_kv && input->packed_decode;
     constexpr int32_t heads_per_group = 8;
     int32_t reduction_shards = 1;
-    if (tiled_decode &&
-        metadata.reduction_item_num <= thread_num / heads_per_group) {
-      reduction_shards = heads_per_group;
+    if (tiled_decode && metadata.reduction_item_num > 0) {
+      // Keep each reduction round within one team and divide a GQA group
+      // evenly, including when the team has an odd number of workers.
+      while (reduction_shards < heads_per_group &&
+             metadata.reduction_item_num <=
+                 thread_num / (2 * reduction_shards)) {
+        reduction_shards *= 2;
+      }
     }
 
     // Initialize split completion flags before the team starts. This removes
