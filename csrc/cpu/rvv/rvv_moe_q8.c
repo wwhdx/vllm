@@ -64,20 +64,6 @@ static inline float sum_q8_group(vfloat32m8_t sum, size_t vl) {
       __riscv_vfredusum_vs_f32m8_f32m1(sum, zero, vl));
 }
 
-static inline float dot_quant_bf16(const __bf16* x, const uint8_t* codes,
-                                   const float* scales, long width) {
-  const size_t vl = q8_group_size;
-  vfloat32m8_t sum = __riscv_vfmv_v_f_f32m8(0.0f, vl);
-  for (long offset = 0; offset < width; offset += q8_group_size) {
-    const vfloat32m8_t values = __riscv_vfwcvtbf16_f_f_v_f32m8(
-        __riscv_vle16_v_bf16m4(x + offset, vl), vl);
-    const vfloat32m8_t weight =
-        load_q8_group(codes + offset, scales[offset / q8_group_size], vl);
-    sum = __riscv_vfmacc_vv_f32m8(sum, values, weight, vl);
-  }
-  return sum_q8_group(sum, vl);
-}
-
 static inline float dot_quant_f32(const float* x, const uint8_t* codes,
                                   const float* scales, long width) {
   const size_t vl = q8_group_size;
@@ -91,7 +77,69 @@ static inline float dot_quant_f32(const float* x, const uint8_t* codes,
   return sum_q8_group(sum, vl);
 }
 
+static inline void dot_quant_f32_pair(const float* x0, const float* x1,
+                                      const uint8_t* codes, const float* scales,
+                                      long width, float* y0, float* y1) {
+  const size_t vl = q8_group_size;
+  vfloat32m8_t sum0 = __riscv_vfmv_v_f_f32m8(0.0f, vl), sum1 = sum0;
+#pragma clang loop unroll(disable)
+  for (long group = 0; group < width / q8_group_size; ++group) {
+    const long offset = group * q8_group_size;
+    const vfloat32m8_t weight =
+        load_q8_group(codes + offset, scales[group], vl);
+    sum0 = __riscv_vfmacc_vv_f32m8(sum0, __riscv_vle32_v_f32m8(x0 + offset, vl),
+                                   weight, vl);
+    sum1 = __riscv_vfmacc_vv_f32m8(sum1, __riscv_vle32_v_f32m8(x1 + offset, vl),
+                                   weight, vl);
+  }
+  *y0 = sum_q8_group(sum0, vl);
+  *y1 = sum_q8_group(sum1, vl);
+}
+
+static void dot_quant_f32_quad(const float* x0, const float* x1,
+                               const float* x2, const float* x3,
+                               const uint8_t* codes, const float* scales,
+                               long width, float* y0, float* y1, float* y2,
+                               float* y3) {
+  // Two independent 16-lane passes keep the original 32 accumulation lanes.
+  enum { half = q8_group_size / 2 };
+  float partial[4][q8_group_size];
+  for (long first = 0; first < q8_group_size; first += half) {
+    const vfloat32m4_t zero = __riscv_vfmv_v_f_f32m4(0.0f, half);
+    vfloat32m4_t s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+#pragma clang loop unroll(disable)
+    for (long group = 0; group < width / q8_group_size; ++group) {
+      const long k = group * q8_group_size + first;
+      const vint8m1_t compact =
+          __riscv_vle8_v_i8m1((const int8_t*)codes + k, half);
+      const vint32m4_t expanded = __riscv_vsext_vf4_i32m4(compact, half);
+      const vfloat32m4_t weight = __riscv_vfmul_vf_f32m4(
+          __riscv_vfcvt_f_x_v_f32m4(expanded, half), scales[group], half);
+      s0 = __riscv_vfmacc_vv_f32m4(s0, __riscv_vle32_v_f32m4(x0 + k, half),
+                                   weight, half);
+      s1 = __riscv_vfmacc_vv_f32m4(s1, __riscv_vle32_v_f32m4(x1 + k, half),
+                                   weight, half);
+      s2 = __riscv_vfmacc_vv_f32m4(s2, __riscv_vle32_v_f32m4(x2 + k, half),
+                                   weight, half);
+      s3 = __riscv_vfmacc_vv_f32m4(s3, __riscv_vle32_v_f32m4(x3 + k, half),
+                                   weight, half);
+    }
+    __riscv_vse32_v_f32m4(partial[0] + first, s0, half);
+    __riscv_vse32_v_f32m4(partial[1] + first, s1, half);
+    __riscv_vse32_v_f32m4(partial[2] + first, s2, half);
+    __riscv_vse32_v_f32m4(partial[3] + first, s3, half);
+  }
+  const size_t vl = q8_group_size;
+  *y0 = sum_q8_group(__riscv_vle32_v_f32m8(partial[0], vl), vl);
+  *y1 = sum_q8_group(__riscv_vle32_v_f32m8(partial[1], vl), vl);
+  *y2 = sum_q8_group(__riscv_vle32_v_f32m8(partial[2], vl), vl);
+  *y3 = sum_q8_group(__riscv_vle32_v_f32m8(partial[3], vl), vl);
+}
+
 #define RVV_MOE_CODE_DIVISOR 1
+#define RVV_MOE_PAIRED_DOTS
+#define RVV_MOE_FOUR_DOTS
+#define RVV_MOE_STAGE_F32_INPUT
 #include "rvv_moe_quantized.h"
 
 int rvv_moe_q8_bf16(const uint16_t* x, const int8_t* w13, const float* scales13,
