@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Qwen3.6-35B-A3B BF16 text adapter for the bundled EVB2 kernels."""
+"""Qwen3.6-35B-A3B text adapter for the bundled EVB2 kernels."""
 
+import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 
@@ -15,8 +16,18 @@ if TYPE_CHECKING:
 
 supports_qwen36_rvv_hardware = supports_rvv_hardware
 RVV_QWEN36_WORKER = "vllm.v1.worker.cpu.rvv.rvv_worker.RVVCPUWorker"
+ExpertQuantization = Literal["q8", "q4"]
 
 _QWEN36_LAYERS = (["linear_attention"] * 3 + ["full_attention"]) * 10
+
+
+def rvv_expert_quantization() -> ExpertQuantization | None:
+    mode = os.environ.get("RVV_EXPERT_QUANTIZATION")
+    if mode is None:
+        return None
+    if mode not in ("q8", "q4"):
+        raise ValueError("RVV_EXPERT_QUANTIZATION must be q8 or q4")
+    return cast(ExpertQuantization, mode)
 
 
 def bundled_qwen36_library_paths() -> tuple[Path, Path]:

@@ -4,14 +4,14 @@
 """Eager CPU worker for the Qwen3.6 RVV backend."""
 
 import os
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 
 from torch.nn import Module
 
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.rvv_defaults import RVVDefaults, rvv_enabled
-from vllm.utils.rvv_qwen36 import QWEN36
+from vllm.utils.rvv_qwen36 import QWEN36, rvv_expert_quantization
 
 from .rvv_base import RVVWorkerBase
 from .rvv_decoder_backend import decoder_layer_dispatch
@@ -40,7 +40,22 @@ class RVVCPUWorker(RVVWorkerBase):
         get_metrics = getattr(self.model_runner, "get_mtp_metrics", None)
         return get_metrics() if get_metrics is not None else None
 
+    def reload_weights(self, *args, **kwargs) -> None:
+        if self._rvv_calls.get("rvv_quantized_expert_layers"):
+            raise ValueError("Restart the worker to reload quantized RVV experts")
+        return super().reload_weights(*args, **kwargs)
+
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        quantization = rvv_expert_quantization()
+        if quantization is not None and (
+            load_dummy_weights
+            or self.vllm_config.load_config.load_format not in ("auto", "safetensors")
+            or self.vllm_config.speculative_config is not None
+        ):
+            raise ValueError(
+                "RVV expert quantization requires BF16 Safetensors "
+                "and speculative decoding disabled"
+            )
         runtime = self.resolve_rvv_runtime(
             self.vllm_config, load_dummy_weights=load_dummy_weights
         )
@@ -57,9 +72,9 @@ class RVVCPUWorker(RVVWorkerBase):
             fp32_state=state_dtype == "float32",
             aligned=cache.mamba_cache_mode == "align",
         )
-        fuse_decoder = options.decoder
-        compact_gate = options.gate
-        compact_down = options.down
+        fuse_decoder = options.decoder and quantization is None
+        compact_gate = options.gate and quantization is None
+        compact_down = options.down and quantization is None
         compact_moe = compact_gate or compact_down
         blocked_state = options.blocked
         prefill_checkpoints = options.checkpoints
@@ -78,9 +93,8 @@ class RVVCPUWorker(RVVWorkerBase):
                 pacc = PACCLinearBackend(
                     runtime.pacc,
                     self._rvv_calls,
-                    offload_moe=os.environ.get(
-                        "RVV_PACC_MOE", "1" if compact_down else "0"
-                    )
+                    offload_moe=quantization is None
+                    and os.environ.get("RVV_PACC_MOE", "1" if compact_down else "0")
                     == "1",
                     cpu_library=library,
                 )
@@ -98,45 +112,56 @@ class RVVCPUWorker(RVVWorkerBase):
                         library, self._rvv_calls, self.vllm_config
                     )
                 )
-            codec = None
-            if compact_moe or os.environ.get("RVV_EXPERT_CODEC") == "1":
-                from .rvv_moe_codec import ExpertCodec
-
-                codec = ExpertCodec(
-                    library,
-                    self._rvv_calls,
-                    compact_gate=compact_gate,
-                    compact_down=compact_down,
-                )
-                runtime_hooks.enter_context(codec.prepare_weights())
-            (
-                fused_moe_prefill,
-                retained_routed,
-                retained_bounds,
-            ) = runtime_hooks.enter_context(
-                moe_dispatch(
-                    library,
-                    self._rvv_calls,
-                    packed_prefill=compact_moe
-                    or os.environ.get("RVV_PACKED_MOE") == "1",
-                    codec=codec,
-                    pacc=pacc,
-                )
-            )
+            codec = expert_quantizer = None
             retained_moe = bounded_moe = None
-            if router_path or os.environ.get("RVV_DIRECT_MOE") == "1":
-                moe_bindings, retained_moe, bounded_moe = runtime_hooks.enter_context(
-                    moe_decode_dispatch(
+            if quantization is not None:
+                from .rvv_quantized_experts import QuantizedExperts
+
+                expert_quantizer = QuantizedExperts(
+                    library, quantization, self._rvv_calls
+                )
+            else:
+                if compact_moe or os.environ.get("RVV_EXPERT_CODEC") == "1":
+                    from .rvv_moe_codec import ExpertCodec
+
+                    codec = ExpertCodec(
                         library,
                         self._rvv_calls,
-                        router_path=router_path,
+                        compact_gate=compact_gate,
+                        compact_down=compact_down,
+                    )
+                    runtime_hooks.enter_context(codec.prepare_weights())
+                (
+                    fused_moe_prefill,
+                    retained_routed,
+                    retained_bounds,
+                ) = runtime_hooks.enter_context(
+                    moe_dispatch(
+                        library,
+                        self._rvv_calls,
+                        packed_prefill=compact_moe
+                        or os.environ.get("RVV_PACKED_MOE") == "1",
                         codec=codec,
-                        fused_prefill=fused_moe_prefill,
-                        retained_routed=retained_routed,
-                        retained_bounds=retained_bounds,
                         pacc=pacc,
                     )
                 )
+                if router_path or os.environ.get("RVV_DIRECT_MOE") == "1":
+                    (
+                        moe_bindings,
+                        retained_moe,
+                        bounded_moe,
+                    ) = runtime_hooks.enter_context(
+                        moe_decode_dispatch(
+                            library,
+                            self._rvv_calls,
+                            router_path=router_path,
+                            codec=codec,
+                            fused_prefill=fused_moe_prefill,
+                            retained_routed=retained_routed,
+                            retained_bounds=retained_bounds,
+                            pacc=pacc,
+                        )
+                    )
             if hasattr(library, "rvv_gdn_conv_bf16"):
                 runtime_hooks.enter_context(
                     gdn_conv_dispatch(
@@ -186,6 +211,13 @@ class RVVCPUWorker(RVVWorkerBase):
                 )
             if os.environ.get("RVV_ROPE", default_kernel) == "1":
                 runtime_hooks.enter_context(rope_dispatch(library, self._rvv_calls))
+            expert_weights: AbstractContextManager[None] = nullcontext()
+            if expert_quantizer is not None:
+                expert_weights = expert_quantizer.load_model(
+                    self.model_config.get_total_num_hidden_layers()
+                )
+            elif not load_dummy_weights and options.mmap:
+                expert_weights = mmap_expert_weights(self.vllm_config, self._rvv_calls)
             with (
                 model_dispatch(
                     library,
@@ -198,9 +230,7 @@ class RVVCPUWorker(RVVWorkerBase):
                 gdn_prefill_checkpoint_dispatch(self.vllm_config)
                 if prefill_checkpoints
                 else nullcontext(),
-                mmap_expert_weights(self.vllm_config, self._rvv_calls)
-                if not load_dummy_weights and options.mmap
-                else nullcontext(),
+                expert_weights,
             ):
                 super().load_model(load_dummy_weights=load_dummy_weights)
             if not HAS_TRITON:
@@ -244,6 +274,13 @@ class RVVCPUWorker(RVVWorkerBase):
                 )
         self._rvv_gdn_state = gdn_state
         calls = self._rvv_calls
+        if quantization is not None:
+            logger.info(
+                "RVV %s online quantization stored %d bytes in %d routed MoE layers",
+                quantization,
+                calls["rvv_quantized_expert_bytes"],
+                calls["rvv_quantized_expert_layers"],
+            )
         logger.info(
             "RVV runtime: decoder=%s packed_layers=%d gate=%d down=%d "
             "blocked_state=%s checkpoints=%s prefix_cache=%s mmap_tensors=%d "
