@@ -2335,6 +2335,15 @@ class EngineArgs:
             else:
                 self.enable_chunked_prefill = rvv_plan.hybrid_cache
                 self.enable_prefix_caching = rvv_plan.hybrid_cache
+        if "RVV_EXPERT_QUANTIZATION" in os.environ:
+            from vllm.utils.rvv_qwen36 import QWEN36, rvv_expert_quantization
+
+            rvv_expert_quantization()
+            if rvv_plan is None or rvv_plan.profile is not QWEN36 or rvv_plan.mtp:
+                raise ValueError(
+                    "RVV_EXPERT_QUANTIZATION requires the bundled Qwen3.6 BF16 "
+                    "text worker without speculative decoding"
+                )
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
         layer_types = getattr(model_config.hf_text_config, "layer_types", None)

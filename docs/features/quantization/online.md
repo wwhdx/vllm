@@ -46,6 +46,24 @@ vllm serve Qwen/Qwen3.5-35B-A3B --quantization mxfp4 \
 vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 ```
 
+## Qwen3.6 on RISC-V EVB2
+
+The bundled Qwen3.6-35B-A3B RVV worker can quantize the fused routed expert
+weights directly from a BF16 Safetensors checkpoint during loading. Q8 uses
+signed bytes and Q4 packs two signed values per byte. Both use one FP32 scale
+per 32 weights. The native kernels consume the compressed weights directly.
+Activations, the router, shared experts and other model weights retain the
+precision of the BF16 path.
+
+```bash
+RVV_EXPERT_QUANTIZATION=q8 vllm serve /path/to/Qwen3.6-35B-A3B-BF16 \
+    --language-model-only --dtype bfloat16 --load-format safetensors --enforce-eager
+```
+
+Set `RVV_EXPERT_QUANTIZATION=q4` for the 4-bit kernel. The vLLM build must include
+the selected kernel. This mode requires one eager RVV worker and supports text
+generation without speculative decoding. Quantization runs once per model load.
+
 ## Supported Schemes
 
 | Scheme | Weight recipe | Activation recipe | Notes |

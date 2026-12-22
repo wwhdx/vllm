@@ -13,6 +13,7 @@ add_library(rvv_qwen36 SHARED
     "${rvv_dir}/rvv_gdn_recurrent.c"
     "${rvv_dir}/rvv_gdn_layer.c"
     "${rvv_dir}/rvv_moe.c"
+    "${rvv_dir}/rvv_moe_q4.c"
     "${rvv_dir}/rvv_moe_packed.c"
     "${rvv_dir}/rvv_moe_codec.c"
     "${rvv_dir}/rvv_rope.c"
