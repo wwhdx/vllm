@@ -32,8 +32,7 @@ static inline float quantized_swiglu(float gate, float up) {
 }
 
 // Each format supplies dot products and the number of values per byte.
-// Paired and four-input dots reuse a weight row across inputs. Fused gate/up
-// reuses one input in the last or only assignment of an expert group.
+// Paired and four-input dots reuse a weight row across inputs.
 static int run_quantized_moe(const __bf16* x, const uint8_t* w13,
                              const float* scales13, const uint8_t* w2,
                              const float* scales2, const int32_t* ids,
@@ -134,14 +133,8 @@ static int run_quantized_moe(const __bf16* x, const uint8_t* w13,
         const long route = order[i];
         const ProjectionInput* input =
             projection_input + (route / topk) * hidden;
-#ifdef RVV_MOE_FUSED_GATE_UP
-        float g, u;
-        dot_quant_gate_up(input, gate_codes, gate_scales, up_codes, up_scales,
-                          hidden, &g, &u);
-#else
         const float g = dot_quant_input(input, gate_codes, gate_scales, hidden);
         const float u = dot_quant_input(input, up_codes, up_scales, hidden);
-#endif
         act[route * intermediate + channel] = quantized_swiglu(g, u);
       }
     }
